@@ -11,7 +11,7 @@ named kqv, the import/export keywords are removed, and the BIP39 word list is em
 import hashlib, json, os, re, sys
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 
 
 def read(name):
