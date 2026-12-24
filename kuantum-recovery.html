@@ -29,7 +29,7 @@
   td, th { text-align:left; padding:6px 4px; border-bottom:1px solid var(--line); vertical-align:top; }
   .ok { color:var(--accent); } .bad { color:var(--bad); } .wait { color:var(--warn); }
   #log { background:#070a0e; border:1px solid var(--line); border-radius:10px; padding:12px; min-height:60px; max-height:360px; overflow:auto; font:13px/1.5 ui-monospace,Menlo,Consolas,monospace; white-space:pre-wrap; }
-  .hidden { display:none; }
+  .hidden { display:none !important; }
   label.check { display:flex; gap:10px; align-items:flex-start; margin-top:12px; }
   details summary { cursor:pointer; color:var(--dim); }
   footer { color:var(--dim); font-size:13px; margin-top:30px; }
@@ -65,6 +65,7 @@
   <section class="card hidden" id="step3">
     <h2>3. Move everything</h2>
     <div id="plan"></div>
+    <label class="check hidden" id="ackRow"><input type="checkbox" id="ack"> <span>I understand that the reserved payment above goes to that address, not to mine, and cannot be changed.</span></label>
     <label class="check"><input type="checkbox" id="confirm"> <span>I checked the address above, character by character. KDA sent to a wrong address cannot be brought back.</span></label>
     <button id="go" disabled>Move everything</button>
   </section>
@@ -73,6 +74,7 @@
     <h2>Progress</h2>
     <p class="dim">Keep this page open until it says Done. A vault payment waits about 10 minutes for its reservation to become final. If it stops, run it again: it continues from what the chain shows.</p>
     <div id="log"></div>
+    <div id="result" class="hidden" style="margin-top:14px"></div>
   </section>
 
   <details class="card">
@@ -395,6 +397,7 @@ const RESERVE_GAS = 2500;      // a reservation uses about 400
 const WITHDRAW_GAS = 20000;    // a vault payment uses about 10,000 to 13,000
 const UNIT = 10n ** 12n;       // 1 KDA in the smallest unit the coin contract keeps (12 decimals)
 const SWEEP_STEP = 10n ** 6n;         // plain transfers move whole millionths of a KDA (6 decimals)
+const DUST = 10n ** 9n;        // 0.001 KDA: below this, a balance costs more to move than it is worth
 const HASH_RE = /^[A-Za-z0-9_-]{43}$/;
 const K_RE = /^k:[0-9a-f]{64}$/;
 
@@ -506,6 +509,26 @@ async function buildCommand(cfg, chain, code, data, signer = null, gasLimit = 15
 }
 
 const errorText = (e) => (e && typeof e === "object" && typeof e.message === "string" ? e.message : typeof e === "string" ? e : "refused").slice(0, 300);
+
+// ------------------------------------------------------------------ what the user is asked to confirm
+
+/**
+ * Where the vault's KDA will go, from a scan: a payment already reserved for the current key is completed first,
+ * exactly as reserved; whatever remains then goes to DESTINATION.
+ * Returns { pending } when a reservation exists but is not final yet (the split cannot be known), else
+ * { reserved: {recipient, units} | null, toDestination: units, total: units }.
+ */
+function vaultPlan(scan, destination) {
+  const v = scan.vault;
+  if (!v.exists || v.balance === 0n) return { reserved: null, toDestination: 0n, total: 0n };
+  const res = scan.reservation;
+  if (res.present && !res.final) return { pending: true, total: v.balance };
+  if (!res.present) return { reserved: null, toDestination: v.balance, total: v.balance };
+  const units = toUnits(res.record.amount);
+  if (res.record.recipient === destination) return { reserved: null, toDestination: v.balance, total: v.balance };
+  const rest = v.balance > units ? v.balance - units : 0n;
+  return { reserved: { recipient: res.record.recipient, units }, toDestination: rest, total: v.balance };
+}
 
 // ------------------------------------------------------------------ recovery
 
@@ -808,7 +831,10 @@ class Recovery {
     throw new Error("The vault still holds KDA after several rounds. Run the tool again.");
   }
 
-  /** Everything: the vault first (the fee key pays its fees), then the receiving address, then the fee key itself. */
+  /**
+   * Everything: the vault first (the fee key pays its fees), then the receiving address, then the fee key itself.
+   * Returns a reconciliation: what moved, what is left on chain and why, and whether recovery is complete.
+   */
   async recoverAll(destination) {
     if (!K_RE.test(destination)) throw new Error("The destination must be a k: address.");
     if (destination === this.keys.fee.account || destination === this.keys.intake.account)
@@ -816,28 +842,47 @@ class Recovery {
     if (await this.destinationStatus(destination) === "mismatch")
       throw new Error("That address exists with a different key, so KDA sent there would fail. Check the address.");
     await this.checkContracts();
+    const skipped = [];
     const state = await this.vaultState();
     if (state.exists && state.balance > 0n) await this.drainVault(destination);
+    const usable = [];
     for (const chain of this.cfg.chains) {
-      if (await this.destinationStatus(destination, chain) === "mismatch") { this.log(`Chain ${chain}: the destination exists there with a different key; skipped.`); continue; }
-      await this.sweep(this.keys.intake, chain, destination, `Receiving address, chain ${chain}`);
+      if (await this.destinationStatus(destination, chain) === "mismatch") {
+        skipped.push({ chain, reason: "the destination exists on this chain with a different key" });
+        this.log(`Chain ${chain}: the destination exists there with a different key; nothing moved on this chain.`);
+      } else usable.push(chain);
     }
-    for (const chain of this.cfg.chains) {
-      if (await this.destinationStatus(destination, chain) === "mismatch") continue;
-      await this.sweep(this.keys.fee, chain, destination, `Fee key, chain ${chain}`);
+    for (const chain of usable) await this.sweep(this.keys.intake, chain, destination, `Receiving address, chain ${chain}`);
+    for (const chain of usable) await this.sweep(this.keys.fee, chain, destination, `Fee key, chain ${chain}`);
+    return this.reconcile(skipped);
+  }
+
+  /** What is still on chain after a run, read fresh. Amounts at or below DUST cost more to move than they are worth. */
+  async reconcile(skipped = []) {
+    const vault = await this.vaultState();
+    const left = [];
+    if (vault.exists && vault.balance > 0n) left.push({ where: "Vault", chain: this.cfg.chain, units: vault.balance });
+    for (const s of await this.smallBalances()) {
+      if (s.intake) left.push({ where: "Receiving address", chain: s.chain, units: s.intake });
+      if (s.fee) left.push({ where: "Fee key", chain: s.chain, units: s.fee });
     }
-    this.log("Done.");
+    const real = left.filter((l) => l.where === "Vault" || l.units > DUST || skipped.some((k) => k.chain === l.chain));
+    const complete = real.length === 0;
+    this.log(complete ? "Done. Everything was moved." : "Finished, but some KDA is still on chain. See the summary below.");
+    for (const l of left) this.log(`  Left: ${l.where}, chain ${l.chain}: ${kda(l.units)} KDA${real.includes(l) ? "" : " (too small to be worth a network fee)"}`);
+    for (const k of skipped) this.log(`  Skipped chain ${k.chain}: ${k.reason}.`);
+    return { complete, left, skipped };
   }
 }
 
 const BIP39_ENGLISH = "abandon\nability\nable\nabout\nabove\nabsent\nabsorb\nabstract\nabsurd\nabuse\naccess\naccident\naccount\naccuse\nachieve\nacid\nacoustic\nacquire\nacross\nact\naction\nactor\nactress\nactual\nadapt\nadd\naddict\naddress\nadjust\nadmit\nadult\nadvance\nadvice\naerobic\naffair\nafford\nafraid\nagain\nage\nagent\nagree\nahead\naim\nair\nairport\naisle\nalarm\nalbum\nalcohol\nalert\nalien\nall\nalley\nallow\nalmost\nalone\nalpha\nalready\nalso\nalter\nalways\namateur\namazing\namong\namount\namused\nanalyst\nanchor\nancient\nanger\nangle\nangry\nanimal\nankle\nannounce\nannual\nanother\nanswer\nantenna\nantique\nanxiety\nany\napart\napology\nappear\napple\napprove\napril\narch\narctic\narea\narena\nargue\narm\narmed\narmor\narmy\naround\narrange\narrest\narrive\narrow\nart\nartefact\nartist\nartwork\nask\naspect\nassault\nasset\nassist\nassume\nasthma\nathlete\natom\nattack\nattend\nattitude\nattract\nauction\naudit\naugust\naunt\nauthor\nauto\nautumn\naverage\navocado\navoid\nawake\naware\naway\nawesome\nawful\nawkward\naxis\nbaby\nbachelor\nbacon\nbadge\nbag\nbalance\nbalcony\nball\nbamboo\nbanana\nbanner\nbar\nbarely\nbargain\nbarrel\nbase\nbasic\nbasket\nbattle\nbeach\nbean\nbeauty\nbecause\nbecome\nbeef\nbefore\nbegin\nbehave\nbehind\nbelieve\nbelow\nbelt\nbench\nbenefit\nbest\nbetray\nbetter\nbetween\nbeyond\nbicycle\nbid\nbike\nbind\nbiology\nbird\nbirth\nbitter\nblack\nblade\nblame\nblanket\nblast\nbleak\nbless\nblind\nblood\nblossom\nblouse\nblue\nblur\nblush\nboard\nboat\nbody\nboil\nbomb\nbone\nbonus\nbook\nboost\nborder\nboring\nborrow\nboss\nbottom\nbounce\nbox\nboy\nbracket\nbrain\nbrand\nbrass\nbrave\nbread\nbreeze\nbrick\nbridge\nbrief\nbright\nbring\nbrisk\nbroccoli\nbroken\nbronze\nbroom\nbrother\nbrown\nbrush\nbubble\nbuddy\nbudget\nbuffalo\nbuild\nbulb\nbulk\nbullet\nbundle\nbunker\nburden\nburger\nburst\nbus\nbusiness\nbusy\nbutter\nbuyer\nbuzz\ncabbage\ncabin\ncable\ncactus\ncage\ncake\ncall\ncalm\ncamera\ncamp\ncan\ncanal\ncancel\ncandy\ncannon\ncanoe\ncanvas\ncanyon\ncapable\ncapital\ncaptain\ncar\ncarbon\ncard\ncargo\ncarpet\ncarry\ncart\ncase\ncash\ncasino\ncastle\ncasual\ncat\ncatalog\ncatch\ncategory\ncattle\ncaught\ncause\ncaution\ncave\nceiling\ncelery\ncement\ncensus\ncentury\ncereal\ncertain\nchair\nchalk\nchampion\nchange\nchaos\nchapter\ncharge\nchase\nchat\ncheap\ncheck\ncheese\nchef\ncherry\nchest\nchicken\nchief\nchild\nchimney\nchoice\nchoose\nchronic\nchuckle\nchunk\nchurn\ncigar\ncinnamon\ncircle\ncitizen\ncity\ncivil\nclaim\nclap\nclarify\nclaw\nclay\nclean\nclerk\nclever\nclick\nclient\ncliff\nclimb\nclinic\nclip\nclock\nclog\nclose\ncloth\ncloud\nclown\nclub\nclump\ncluster\nclutch\ncoach\ncoast\ncoconut\ncode\ncoffee\ncoil\ncoin\ncollect\ncolor\ncolumn\ncombine\ncome\ncomfort\ncomic\ncommon\ncompany\nconcert\nconduct\nconfirm\ncongress\nconnect\nconsider\ncontrol\nconvince\ncook\ncool\ncopper\ncopy\ncoral\ncore\ncorn\ncorrect\ncost\ncotton\ncouch\ncountry\ncouple\ncourse\ncousin\ncover\ncoyote\ncrack\ncradle\ncraft\ncram\ncrane\ncrash\ncrater\ncrawl\ncrazy\ncream\ncredit\ncreek\ncrew\ncricket\ncrime\ncrisp\ncritic\ncrop\ncross\ncrouch\ncrowd\ncrucial\ncruel\ncruise\ncrumble\ncrunch\ncrush\ncry\ncrystal\ncube\nculture\ncup\ncupboard\ncurious\ncurrent\ncurtain\ncurve\ncushion\ncustom\ncute\ncycle\ndad\ndamage\ndamp\ndance\ndanger\ndaring\ndash\ndaughter\ndawn\nday\ndeal\ndebate\ndebris\ndecade\ndecember\ndecide\ndecline\ndecorate\ndecrease\ndeer\ndefense\ndefine\ndefy\ndegree\ndelay\ndeliver\ndemand\ndemise\ndenial\ndentist\ndeny\ndepart\ndepend\ndeposit\ndepth\ndeputy\nderive\ndescribe\ndesert\ndesign\ndesk\ndespair\ndestroy\ndetail\ndetect\ndevelop\ndevice\ndevote\ndiagram\ndial\ndiamond\ndiary\ndice\ndiesel\ndiet\ndiffer\ndigital\ndignity\ndilemma\ndinner\ndinosaur\ndirect\ndirt\ndisagree\ndiscover\ndisease\ndish\ndismiss\ndisorder\ndisplay\ndistance\ndivert\ndivide\ndivorce\ndizzy\ndoctor\ndocument\ndog\ndoll\ndolphin\ndomain\ndonate\ndonkey\ndonor\ndoor\ndose\ndouble\ndove\ndraft\ndragon\ndrama\ndrastic\ndraw\ndream\ndress\ndrift\ndrill\ndrink\ndrip\ndrive\ndrop\ndrum\ndry\nduck\ndumb\ndune\nduring\ndust\ndutch\nduty\ndwarf\ndynamic\neager\neagle\nearly\nearn\nearth\neasily\neast\neasy\necho\necology\neconomy\nedge\nedit\neducate\neffort\negg\neight\neither\nelbow\nelder\nelectric\nelegant\nelement\nelephant\nelevator\nelite\nelse\nembark\nembody\nembrace\nemerge\nemotion\nemploy\nempower\nempty\nenable\nenact\nend\nendless\nendorse\nenemy\nenergy\nenforce\nengage\nengine\nenhance\nenjoy\nenlist\nenough\nenrich\nenroll\nensure\nenter\nentire\nentry\nenvelope\nepisode\nequal\nequip\nera\nerase\nerode\nerosion\nerror\nerupt\nescape\nessay\nessence\nestate\neternal\nethics\nevidence\nevil\nevoke\nevolve\nexact\nexample\nexcess\nexchange\nexcite\nexclude\nexcuse\nexecute\nexercise\nexhaust\nexhibit\nexile\nexist\nexit\nexotic\nexpand\nexpect\nexpire\nexplain\nexpose\nexpress\nextend\nextra\neye\neyebrow\nfabric\nface\nfaculty\nfade\nfaint\nfaith\nfall\nfalse\nfame\nfamily\nfamous\nfan\nfancy\nfantasy\nfarm\nfashion\nfat\nfatal\nfather\nfatigue\nfault\nfavorite\nfeature\nfebruary\nfederal\nfee\nfeed\nfeel\nfemale\nfence\nfestival\nfetch\nfever\nfew\nfiber\nfiction\nfield\nfigure\nfile\nfilm\nfilter\nfinal\nfind\nfine\nfinger\nfinish\nfire\nfirm\nfirst\nfiscal\nfish\nfit\nfitness\nfix\nflag\nflame\nflash\nflat\nflavor\nflee\nflight\nflip\nfloat\nflock\nfloor\nflower\nfluid\nflush\nfly\nfoam\nfocus\nfog\nfoil\nfold\nfollow\nfood\nfoot\nforce\nforest\nforget\nfork\nfortune\nforum\nforward\nfossil\nfoster\nfound\nfox\nfragile\nframe\nfrequent\nfresh\nfriend\nfringe\nfrog\nfront\nfrost\nfrown\nfrozen\nfruit\nfuel\nfun\nfunny\nfurnace\nfury\nfuture\ngadget\ngain\ngalaxy\ngallery\ngame\ngap\ngarage\ngarbage\ngarden\ngarlic\ngarment\ngas\ngasp\ngate\ngather\ngauge\ngaze\ngeneral\ngenius\ngenre\ngentle\ngenuine\ngesture\nghost\ngiant\ngift\ngiggle\nginger\ngiraffe\ngirl\ngive\nglad\nglance\nglare\nglass\nglide\nglimpse\nglobe\ngloom\nglory\nglove\nglow\nglue\ngoat\ngoddess\ngold\ngood\ngoose\ngorilla\ngospel\ngossip\ngovern\ngown\ngrab\ngrace\ngrain\ngrant\ngrape\ngrass\ngravity\ngreat\ngreen\ngrid\ngrief\ngrit\ngrocery\ngroup\ngrow\ngrunt\nguard\nguess\nguide\nguilt\nguitar\ngun\ngym\nhabit\nhair\nhalf\nhammer\nhamster\nhand\nhappy\nharbor\nhard\nharsh\nharvest\nhat\nhave\nhawk\nhazard\nhead\nhealth\nheart\nheavy\nhedgehog\nheight\nhello\nhelmet\nhelp\nhen\nhero\nhidden\nhigh\nhill\nhint\nhip\nhire\nhistory\nhobby\nhockey\nhold\nhole\nholiday\nhollow\nhome\nhoney\nhood\nhope\nhorn\nhorror\nhorse\nhospital\nhost\nhotel\nhour\nhover\nhub\nhuge\nhuman\nhumble\nhumor\nhundred\nhungry\nhunt\nhurdle\nhurry\nhurt\nhusband\nhybrid\nice\nicon\nidea\nidentify\nidle\nignore\nill\nillegal\nillness\nimage\nimitate\nimmense\nimmune\nimpact\nimpose\nimprove\nimpulse\ninch\ninclude\nincome\nincrease\nindex\nindicate\nindoor\nindustry\ninfant\ninflict\ninform\ninhale\ninherit\ninitial\ninject\ninjury\ninmate\ninner\ninnocent\ninput\ninquiry\ninsane\ninsect\ninside\ninspire\ninstall\nintact\ninterest\ninto\ninvest\ninvite\ninvolve\niron\nisland\nisolate\nissue\nitem\nivory\njacket\njaguar\njar\njazz\njealous\njeans\njelly\njewel\njob\njoin\njoke\njourney\njoy\njudge\njuice\njump\njungle\njunior\njunk\njust\nkangaroo\nkeen\nkeep\nketchup\nkey\nkick\nkid\nkidney\nkind\nkingdom\nkiss\nkit\nkitchen\nkite\nkitten\nkiwi\nknee\nknife\nknock\nknow\nlab\nlabel\nlabor\nladder\nlady\nlake\nlamp\nlanguage\nlaptop\nlarge\nlater\nlatin\nlaugh\nlaundry\nlava\nlaw\nlawn\nlawsuit\nlayer\nlazy\nleader\nleaf\nlearn\nleave\nlecture\nleft\nleg\nlegal\nlegend\nleisure\nlemon\nlend\nlength\nlens\nleopard\nlesson\nletter\nlevel\nliar\nliberty\nlibrary\nlicense\nlife\nlift\nlight\nlike\nlimb\nlimit\nlink\nlion\nliquid\nlist\nlittle\nlive\nlizard\nload\nloan\nlobster\nlocal\nlock\nlogic\nlonely\nlong\nloop\nlottery\nloud\nlounge\nlove\nloyal\nlucky\nluggage\nlumber\nlunar\nlunch\nluxury\nlyrics\nmachine\nmad\nmagic\nmagnet\nmaid\nmail\nmain\nmajor\nmake\nmammal\nman\nmanage\nmandate\nmango\nmansion\nmanual\nmaple\nmarble\nmarch\nmargin\nmarine\nmarket\nmarriage\nmask\nmass\nmaster\nmatch\nmaterial\nmath\nmatrix\nmatter\nmaximum\nmaze\nmeadow\nmean\nmeasure\nmeat\nmechanic\nmedal\nmedia\nmelody\nmelt\nmember\nmemory\nmention\nmenu\nmercy\nmerge\nmerit\nmerry\nmesh\nmessage\nmetal\nmethod\nmiddle\nmidnight\nmilk\nmillion\nmimic\nmind\nminimum\nminor\nminute\nmiracle\nmirror\nmisery\nmiss\nmistake\nmix\nmixed\nmixture\nmobile\nmodel\nmodify\nmom\nmoment\nmonitor\nmonkey\nmonster\nmonth\nmoon\nmoral\nmore\nmorning\nmosquito\nmother\nmotion\nmotor\nmountain\nmouse\nmove\nmovie\nmuch\nmuffin\nmule\nmultiply\nmuscle\nmuseum\nmushroom\nmusic\nmust\nmutual\nmyself\nmystery\nmyth\nnaive\nname\nnapkin\nnarrow\nnasty\nnation\nnature\nnear\nneck\nneed\nnegative\nneglect\nneither\nnephew\nnerve\nnest\nnet\nnetwork\nneutral\nnever\nnews\nnext\nnice\nnight\nnoble\nnoise\nnominee\nnoodle\nnormal\nnorth\nnose\nnotable\nnote\nnothing\nnotice\nnovel\nnow\nnuclear\nnumber\nnurse\nnut\noak\nobey\nobject\noblige\nobscure\nobserve\nobtain\nobvious\noccur\nocean\noctober\nodor\noff\noffer\noffice\noften\noil\nokay\nold\nolive\nolympic\nomit\nonce\none\nonion\nonline\nonly\nopen\nopera\nopinion\noppose\noption\norange\norbit\norchard\norder\nordinary\norgan\norient\noriginal\norphan\nostrich\nother\noutdoor\nouter\noutput\noutside\noval\noven\nover\nown\nowner\noxygen\noyster\nozone\npact\npaddle\npage\npair\npalace\npalm\npanda\npanel\npanic\npanther\npaper\nparade\nparent\npark\nparrot\nparty\npass\npatch\npath\npatient\npatrol\npattern\npause\npave\npayment\npeace\npeanut\npear\npeasant\npelican\npen\npenalty\npencil\npeople\npepper\nperfect\npermit\nperson\npet\nphone\nphoto\nphrase\nphysical\npiano\npicnic\npicture\npiece\npig\npigeon\npill\npilot\npink\npioneer\npipe\npistol\npitch\npizza\nplace\nplanet\nplastic\nplate\nplay\nplease\npledge\npluck\nplug\nplunge\npoem\npoet\npoint\npolar\npole\npolice\npond\npony\npool\npopular\nportion\nposition\npossible\npost\npotato\npottery\npoverty\npowder\npower\npractice\npraise\npredict\nprefer\nprepare\npresent\npretty\nprevent\nprice\npride\nprimary\nprint\npriority\nprison\nprivate\nprize\nproblem\nprocess\nproduce\nprofit\nprogram\nproject\npromote\nproof\nproperty\nprosper\nprotect\nproud\nprovide\npublic\npudding\npull\npulp\npulse\npumpkin\npunch\npupil\npuppy\npurchase\npurity\npurpose\npurse\npush\nput\npuzzle\npyramid\nquality\nquantum\nquarter\nquestion\nquick\nquit\nquiz\nquote\nrabbit\nraccoon\nrace\nrack\nradar\nradio\nrail\nrain\nraise\nrally\nramp\nranch\nrandom\nrange\nrapid\nrare\nrate\nrather\nraven\nraw\nrazor\nready\nreal\nreason\nrebel\nrebuild\nrecall\nreceive\nrecipe\nrecord\nrecycle\nreduce\nreflect\nreform\nrefuse\nregion\nregret\nregular\nreject\nrelax\nrelease\nrelief\nrely\nremain\nremember\nremind\nremove\nrender\nrenew\nrent\nreopen\nrepair\nrepeat\nreplace\nreport\nrequire\nrescue\nresemble\nresist\nresource\nresponse\nresult\nretire\nretreat\nreturn\nreunion\nreveal\nreview\nreward\nrhythm\nrib\nribbon\nrice\nrich\nride\nridge\nrifle\nright\nrigid\nring\nriot\nripple\nrisk\nritual\nrival\nriver\nroad\nroast\nrobot\nrobust\nrocket\nromance\nroof\nrookie\nroom\nrose\nrotate\nrough\nround\nroute\nroyal\nrubber\nrude\nrug\nrule\nrun\nrunway\nrural\nsad\nsaddle\nsadness\nsafe\nsail\nsalad\nsalmon\nsalon\nsalt\nsalute\nsame\nsample\nsand\nsatisfy\nsatoshi\nsauce\nsausage\nsave\nsay\nscale\nscan\nscare\nscatter\nscene\nscheme\nschool\nscience\nscissors\nscorpion\nscout\nscrap\nscreen\nscript\nscrub\nsea\nsearch\nseason\nseat\nsecond\nsecret\nsection\nsecurity\nseed\nseek\nsegment\nselect\nsell\nseminar\nsenior\nsense\nsentence\nseries\nservice\nsession\nsettle\nsetup\nseven\nshadow\nshaft\nshallow\nshare\nshed\nshell\nsheriff\nshield\nshift\nshine\nship\nshiver\nshock\nshoe\nshoot\nshop\nshort\nshoulder\nshove\nshrimp\nshrug\nshuffle\nshy\nsibling\nsick\nside\nsiege\nsight\nsign\nsilent\nsilk\nsilly\nsilver\nsimilar\nsimple\nsince\nsing\nsiren\nsister\nsituate\nsix\nsize\nskate\nsketch\nski\nskill\nskin\nskirt\nskull\nslab\nslam\nsleep\nslender\nslice\nslide\nslight\nslim\nslogan\nslot\nslow\nslush\nsmall\nsmart\nsmile\nsmoke\nsmooth\nsnack\nsnake\nsnap\nsniff\nsnow\nsoap\nsoccer\nsocial\nsock\nsoda\nsoft\nsolar\nsoldier\nsolid\nsolution\nsolve\nsomeone\nsong\nsoon\nsorry\nsort\nsoul\nsound\nsoup\nsource\nsouth\nspace\nspare\nspatial\nspawn\nspeak\nspecial\nspeed\nspell\nspend\nsphere\nspice\nspider\nspike\nspin\nspirit\nsplit\nspoil\nsponsor\nspoon\nsport\nspot\nspray\nspread\nspring\nspy\nsquare\nsqueeze\nsquirrel\nstable\nstadium\nstaff\nstage\nstairs\nstamp\nstand\nstart\nstate\nstay\nsteak\nsteel\nstem\nstep\nstereo\nstick\nstill\nsting\nstock\nstomach\nstone\nstool\nstory\nstove\nstrategy\nstreet\nstrike\nstrong\nstruggle\nstudent\nstuff\nstumble\nstyle\nsubject\nsubmit\nsubway\nsuccess\nsuch\nsudden\nsuffer\nsugar\nsuggest\nsuit\nsummer\nsun\nsunny\nsunset\nsuper\nsupply\nsupreme\nsure\nsurface\nsurge\nsurprise\nsurround\nsurvey\nsuspect\nsustain\nswallow\nswamp\nswap\nswarm\nswear\nsweet\nswift\nswim\nswing\nswitch\nsword\nsymbol\nsymptom\nsyrup\nsystem\ntable\ntackle\ntag\ntail\ntalent\ntalk\ntank\ntape\ntarget\ntask\ntaste\ntattoo\ntaxi\nteach\nteam\ntell\nten\ntenant\ntennis\ntent\nterm\ntest\ntext\nthank\nthat\ntheme\nthen\ntheory\nthere\nthey\nthing\nthis\nthought\nthree\nthrive\nthrow\nthumb\nthunder\nticket\ntide\ntiger\ntilt\ntimber\ntime\ntiny\ntip\ntired\ntissue\ntitle\ntoast\ntobacco\ntoday\ntoddler\ntoe\ntogether\ntoilet\ntoken\ntomato\ntomorrow\ntone\ntongue\ntonight\ntool\ntooth\ntop\ntopic\ntopple\ntorch\ntornado\ntortoise\ntoss\ntotal\ntourist\ntoward\ntower\ntown\ntoy\ntrack\ntrade\ntraffic\ntragic\ntrain\ntransfer\ntrap\ntrash\ntravel\ntray\ntreat\ntree\ntrend\ntrial\ntribe\ntrick\ntrigger\ntrim\ntrip\ntrophy\ntrouble\ntruck\ntrue\ntruly\ntrumpet\ntrust\ntruth\ntry\ntube\ntuition\ntumble\ntuna\ntunnel\nturkey\nturn\nturtle\ntwelve\ntwenty\ntwice\ntwin\ntwist\ntwo\ntype\ntypical\nugly\numbrella\nunable\nunaware\nuncle\nuncover\nunder\nundo\nunfair\nunfold\nunhappy\nuniform\nunique\nunit\nuniverse\nunknown\nunlock\nuntil\nunusual\nunveil\nupdate\nupgrade\nuphold\nupon\nupper\nupset\nurban\nurge\nusage\nuse\nused\nuseful\nuseless\nusual\nutility\nvacant\nvacuum\nvague\nvalid\nvalley\nvalve\nvan\nvanish\nvapor\nvarious\nvast\nvault\nvehicle\nvelvet\nvendor\nventure\nvenue\nverb\nverify\nversion\nvery\nvessel\nveteran\nviable\nvibrant\nvicious\nvictory\nvideo\nview\nvillage\nvintage\nviolin\nvirtual\nvirus\nvisa\nvisit\nvisual\nvital\nvivid\nvocal\nvoice\nvoid\nvolcano\nvolume\nvote\nvoyage\nwage\nwagon\nwait\nwalk\nwall\nwalnut\nwant\nwarfare\nwarm\nwarrior\nwash\nwasp\nwaste\nwater\nwave\nway\nwealth\nweapon\nwear\nweasel\nweather\nweb\nwedding\nweekend\nweird\nwelcome\nwest\nwet\nwhale\nwhat\nwheat\nwheel\nwhen\nwhere\nwhip\nwhisper\nwide\nwidth\nwife\nwild\nwill\nwin\nwindow\nwine\nwing\nwink\nwinner\nwinter\nwire\nwisdom\nwise\nwish\nwitness\nwolf\nwoman\nwonder\nwood\nwool\nword\nwork\nworld\nworry\nworth\nwrap\nwreck\nwrestle\nwrist\nwrite\nwrong\nyard\nyear\nyellow\nyou\nyoung\nyouth\nzebra\nzero\nzone\nzoo\n";
-const VERSION_TEXT = "version 1.0.0";
+const VERSION_TEXT = "version 1.0.1";
 // The page. Plain DOM, no framework. Words are held only in this page's memory.
 
 const $ = (id) => document.getElementById(id);
 const short = (a) => (a.length > 20 ? `${a.slice(0, 10)}…${a.slice(-6)}` : a);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-let WORDS = null, keys = null, rec = null, scanResult = null, destOk = null, running = false;
+let WORDS = null, keys = null, rec = null, scanResult = null, destOk = null, running = false, planBlocked = false;
 
 function log(text) {
   const el = $("log");
@@ -872,7 +917,7 @@ function showSummary(s) {
     const reg = s.registration;
     html += `<tr><td>Registered</td><td>${reg.present && reg.final ? `<span class="ok">yes (${esc(reg.record.kind)})</span>` : reg.present ? "<span class='wait'>not final yet</span>" : "<span class='bad'>no – this tool cannot sign for this vault</span>"}</td></tr>`;
     const res = s.reservation;
-    if (res.present) html += `<tr><td>Reserved payment</td><td class="wait">${res.final ? `Key ${v.counter} is reserved for ${esc(res.record.amount)} KDA to <span class="mono">${esc(res.record.recipient)}</span>. It will be completed first, exactly as reserved.` : "A reservation for the current key is not final yet."}</td></tr>`;
+    if (res.present) html += `<tr><td>Reserved payment</td><td class="wait">${res.final ? `Key ${v.counter} is reserved for ${esc(res.record.amount)} KDA to <span class="mono">${esc(res.record.recipient)}</span>. It will be completed first, exactly as reserved.` : "A payment is reserved for the current key, but the reservation is not final yet (about 10 minutes)."}</td></tr>`;
   }
   html += `<tr><td>Receiving address</td><td class="mono">${esc(keys.intake.account)}</td></tr>`;
   html += `<tr><td>Fee key</td><td class="mono">${esc(keys.fee.account)}</td></tr>`;
@@ -882,19 +927,53 @@ function showSummary(s) {
 }
 
 function showPlan() {
-  const v = scanResult.vault, dest = $("dest").value.trim();
+  const dest = $("dest").value.trim();
+  const plan = vaultPlan(scanResult, dest);
   const items = [];
-  if (v.exists && v.balance > 0n) {
-    const res = scanResult.reservation;
-    if (res.present && res.final && res.record.recipient !== dest)
-      items.push(`Complete the payment already reserved: ${esc(res.record.amount)} KDA to <span class="mono">${esc(short(res.record.recipient))}</span>.`);
-    items.push(`Move the vault's KDA (${esc(kda(v.balance))} KDA) to <span class="mono">${esc(short(dest))}</span>. The fee key pays about 0.015 KDA in network fees.`);
+  let blocked = false, needsAck = false;
+  if (plan.pending) {
+    items.push(`<span class="wait">A payment is reserved for the vault's current key, but the reservation is not final yet, so how the ${esc(kda(plan.total))} KDA will be split cannot be shown. Wait about 10 minutes, then press <b>Find my vault</b> again.</span>`);
+    blocked = true;
+  } else if (plan.total > 0n) {
+    if (plan.reserved) {
+      needsAck = true;
+      items.push(`<b>${esc(kda(plan.reserved.units))} KDA</b> from the vault go to <span class="mono">${esc(plan.reserved.recipient)}</span>. ` +
+        `This payment was already reserved on chain for the vault's current key (by Kuantum or another device), and it is the only payment that key may ever make, so it is completed exactly as reserved.`);
+      items.push(plan.toDestination > 0n
+        ? `Then the rest, <b>${esc(kda(plan.toDestination))} KDA</b>, goes from the vault to your address <span class="mono">${esc(dest)}</span>.`
+        : `<span class="bad">Nothing from the vault reaches your address <span class="mono">${esc(dest)}</span>: the reserved payment takes the whole vault.</span>`);
+    } else {
+      items.push(`<b>${esc(kda(plan.toDestination))} KDA</b> from the vault go to <span class="mono">${esc(dest)}</span>.`);
+    }
   }
   const small = scanResult.small.filter((s) => (s.intake ?? 0n) > 0n || (s.fee ?? 0n) > 0n);
-  if (small.length) items.push(`Move what the receiving address and the fee key hold (${small.length} chain${small.length > 1 ? "s" : ""}), less a small network fee on each.`);
+  const smallTotal = small.reduce((t, s) => t + (s.intake ?? 0n) + (s.fee ?? 0n), 0n);
+  if (small.length) items.push(`Up to <b>${esc(kda(smallTotal))} KDA</b> from the receiving address and the fee key (${small.length} chain${small.length > 1 ? "s" : ""}) go to <span class="mono">${esc(dest)}</span>, less the network fees. Amounts too small to cover a fee stay where they are.`);
   if (!items.length) items.push("There is nothing to move.");
   $("plan").innerHTML = "<ol>" + items.map((i) => `<li>${i}</li>`).join("") + "</ol>" +
-    "<p class='dim'>The fee key needs about 0.025 KDA on chain " + esc(CONFIG.chain) + " for the vault payment. If it has less, the tool tops it up from the receiving address, or tells you what to send.</p>";
+    (plan.total > 0n && !plan.pending ? "<p class='dim'>Network fees for the vault (about 0.015 KDA) are paid by the fee key on chain " + esc(CONFIG.chain) +
+      ". It must hold at least 0.0225 KDA there; about 0.05 KDA is a comfortable amount. If it holds less, the tool tops it up from the receiving address, or tells you what to send.</p>" : "");
+  $("ackRow").classList.toggle("hidden", !needsAck);
+  $("ack").checked = false;
+  planBlocked = blocked;
+  updateGo();
+}
+
+function updateGo() {
+  const ackOk = $("ackRow").classList.contains("hidden") || $("ack").checked;
+  $("go").disabled = running || planBlocked || !destOk || !$("confirm").checked || !ackOk;
+}
+
+function showResult(r) {
+  const el = $("result");
+  el.classList.remove("hidden");
+  const rows = r.left.map((l) => `<tr><td>${esc(l.where)}</td><td>${esc(l.chain)}</td><td>${esc(kda(l.units))} KDA</td></tr>`).join("");
+  el.innerHTML = (r.complete
+    ? "<h2 class='ok'>Done: everything was moved</h2>"
+    : "<h2 class='wait'>Finished, but some KDA is still on chain</h2><p>Do not retire these words yet. Fix the reason below and run again.</p>") +
+    (rows ? `<table><tr><th>Still on</th><th>Chain</th><th>Amount</th></tr>${rows}</table>` +
+      (r.complete ? "<p class='dim'>These amounts are too small to be worth a network fee.</p>" : "") : "") +
+    r.skipped.map((k) => `<p class="bad">Chain ${esc(k.chain)} skipped: ${esc(k.reason)}.</p>`).join("");
 }
 
 async function find() {
@@ -924,22 +1003,21 @@ async function checkDest() {
     if (status === "mismatch") throw new Error("That address exists with a different key on chain " + CONFIG.chain + ". KDA sent there would fail.");
     $("destStatus").innerHTML = status === "match" ? "<span class='ok'>Address found on chain " + esc(CONFIG.chain) + ".</span>" : "<span class='wait'>New address: it will be created on the first payment. Make sure you hold its key.</span>";
     destOk = dest; showPlan(); $("step3").classList.remove("hidden");
-    $("go").disabled = !$("confirm").checked;
   } catch (e) { $("destStatus").innerHTML = `<span class="bad">${esc(e.message || e)}</span>`; }
 }
 
 async function go() {
   if (running || !destOk || destOk !== $("dest").value.trim()) return;
-  running = true; $("go").disabled = true; $("find").disabled = true; $("checkDest").disabled = true;
-  $("progress").classList.remove("hidden");
+  running = true; updateGo(); $("find").disabled = true; $("checkDest").disabled = true;
+  $("progress").classList.remove("hidden"); $("result").classList.add("hidden");
   try {
-    await rec.recoverAll(destOk);
-    scanResult = await rec.scan(); showSummary(scanResult);
+    showResult(await rec.recoverAll(destOk));
+    scanResult = await rec.scan(); showSummary(scanResult); showPlan();
   } catch (e) {
     log(`Stopped: ${e.message || e}`);
   } finally {
     running = false; $("find").disabled = false; $("checkDest").disabled = false;
-    $("go").disabled = !$("confirm").checked;
+    updateGo();
   }
 }
 
@@ -949,7 +1027,8 @@ $("version").textContent = VERSION_TEXT;
 $("find").onclick = find;
 $("checkDest").onclick = checkDest;
 $("dest").oninput = () => { destOk = null; $("go").disabled = true; $("step3").classList.add("hidden"); $("destStatus").textContent = ""; };
-$("confirm").onchange = () => { $("go").disabled = !($("confirm").checked && destOk); };
+$("confirm").onchange = updateGo;
+$("ack").onchange = updateGo;
 $("go").onclick = go;
 window.addEventListener("beforeunload", (e) => { if (running) { e.preventDefault(); e.returnValue = ""; } });
 

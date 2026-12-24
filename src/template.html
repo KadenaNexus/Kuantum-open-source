@@ -29,7 +29,7 @@
   td, th { text-align:left; padding:6px 4px; border-bottom:1px solid var(--line); vertical-align:top; }
   .ok { color:var(--accent); } .bad { color:var(--bad); } .wait { color:var(--warn); }
   #log { background:#070a0e; border:1px solid var(--line); border-radius:10px; padding:12px; min-height:60px; max-height:360px; overflow:auto; font:13px/1.5 ui-monospace,Menlo,Consolas,monospace; white-space:pre-wrap; }
-  .hidden { display:none; }
+  .hidden { display:none !important; }
   label.check { display:flex; gap:10px; align-items:flex-start; margin-top:12px; }
   details summary { cursor:pointer; color:var(--dim); }
   footer { color:var(--dim); font-size:13px; margin-top:30px; }
@@ -65,6 +65,7 @@
   <section class="card hidden" id="step3">
     <h2>3. Move everything</h2>
     <div id="plan"></div>
+    <label class="check hidden" id="ackRow"><input type="checkbox" id="ack"> <span>I understand that the reserved payment above goes to that address, not to mine, and cannot be changed.</span></label>
     <label class="check"><input type="checkbox" id="confirm"> <span>I checked the address above, character by character. KDA sent to a wrong address cannot be brought back.</span></label>
     <button id="go" disabled>Move everything</button>
   </section>
@@ -73,6 +74,7 @@
     <h2>Progress</h2>
     <p class="dim">Keep this page open until it says Done. A vault payment waits about 10 minutes for its reservation to become final. If it stops, run it again: it continues from what the chain shows.</p>
     <div id="log"></div>
+    <div id="result" class="hidden" style="margin-top:14px"></div>
   </section>
 
   <details class="card">
