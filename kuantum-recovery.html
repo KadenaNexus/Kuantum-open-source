@@ -1,0 +1,959 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https:; img-src data:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Kuantum Recovery</title>
+<style>
+  :root { --bg:#0b0f14; --card:#121821; --line:#243040; --text:#e8eef5; --dim:#9aa8b8; --accent:#5ad1a4; --warn:#f2b84b; --bad:#ff6b6b; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  main { max-width:760px; margin:0 auto; padding:28px 18px 60px; }
+  h1 { font-size:28px; margin:0 0 6px; }
+  h2 { font-size:19px; margin:0 0 10px; }
+  p { margin:0 0 10px; }
+  .dim { color:var(--dim); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:18px; margin:16px 0; }
+  .warn { border-color:#5a4520; }
+  .warn strong { color:var(--warn); }
+  textarea, input[type=text] { width:100%; background:#0b1118; color:var(--text); border:1px solid var(--line); border-radius:10px; padding:12px; font:15px/1.4 ui-monospace,Menlo,Consolas,monospace; }
+  textarea { min-height:96px; resize:vertical; }
+  button { background:var(--accent); color:#06231a; border:0; border-radius:10px; padding:12px 18px; font-weight:650; font-size:15px; cursor:pointer; margin-top:10px; }
+  button.secondary { background:transparent; color:var(--text); border:1px solid var(--line); }
+  button:disabled { opacity:.45; cursor:default; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  .mono { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:13px; word-break:break-all; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  td, th { text-align:left; padding:6px 4px; border-bottom:1px solid var(--line); vertical-align:top; }
+  .ok { color:var(--accent); } .bad { color:var(--bad); } .wait { color:var(--warn); }
+  #log { background:#070a0e; border:1px solid var(--line); border-radius:10px; padding:12px; min-height:60px; max-height:360px; overflow:auto; font:13px/1.5 ui-monospace,Menlo,Consolas,monospace; white-space:pre-wrap; }
+  .hidden { display:none; }
+  label.check { display:flex; gap:10px; align-items:flex-start; margin-top:12px; }
+  details summary { cursor:pointer; color:var(--dim); }
+  footer { color:var(--dim); font-size:13px; margin-top:30px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Kuantum Recovery</h1>
+  <p class="dim">Move the KDA in your Kuantum vault to an ordinary Kadena address, using your 24 recovery words alone. This page works without Kadena Nexus: it runs on your computer and talks directly to public Kadena nodes.</p>
+
+  <div class="card warn">
+    <p><strong>Keep your words safe.</strong> Use only a copy of this file you downloaded yourself from the official link, and check its fingerprint. Never type your 24 words into a page someone sent you. Your words never leave this page: they are not sent to any server.</p>
+  </div>
+
+  <section class="card" id="step1">
+    <h2>1. Your 24 recovery words</h2>
+    <textarea id="phrase" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="word1 word2 word3 …"></textarea>
+    <div class="row"><button id="find">Find my vault</button><span id="findStatus" class="dim"></span></div>
+  </section>
+
+  <section class="card hidden" id="found">
+    <h2>What these words hold</h2>
+    <div id="summary"></div>
+  </section>
+
+  <section class="card hidden" id="step2">
+    <h2>2. Where should the KDA go?</h2>
+    <p class="dim">Paste a k: address from another wallet you control, such as eckoWALLET, Linx or Chainweaver. KDA on chain 1 arrives on chain 1; small amounts found on other chains arrive on the same chain they are on.</p>
+    <input type="text" id="dest" autocomplete="off" spellcheck="false" placeholder="k:…">
+    <div class="row"><button id="checkDest" class="secondary">Check address</button><span id="destStatus" class="dim"></span></div>
+  </section>
+
+  <section class="card hidden" id="step3">
+    <h2>3. Move everything</h2>
+    <div id="plan"></div>
+    <label class="check"><input type="checkbox" id="confirm"> <span>I checked the address above, character by character. KDA sent to a wrong address cannot be brought back.</span></label>
+    <button id="go" disabled>Move everything</button>
+  </section>
+
+  <section class="card hidden" id="progress">
+    <h2>Progress</h2>
+    <p class="dim">Keep this page open until it says Done. A vault payment waits about 10 minutes for its reservation to become final. If it stops, run it again: it continues from what the chain shows.</p>
+    <div id="log"></div>
+  </section>
+
+  <details class="card">
+    <summary>Advanced: nodes and contracts</summary>
+    <p class="dim" style="margin-top:10px">Every vault payment is signed only after its reservation is final on every node listed here. One address per line.</p>
+    <textarea id="nodes" spellcheck="false"></textarea>
+    <p class="dim mono" id="contracts"></p>
+  </details>
+
+  <footer>Kuantum Recovery · open source · Kadena Nexus · <span id="version"></span></footer>
+</main>
+<script>
+"use strict";
+(() => {
+const kqv = (() => {
+// Kadena Quantum Vault signing rules (kqv2), as used by Kuantum.
+// Same results as the Quantum Vault signing tool for every input both accept; this copy
+// accepts fewer inputs (see "strict input rules" below). No independent audit yet. No dependencies.
+
+const VERSION = "kqv2";
+const CHAINS = 67;
+const MSG_CHAINS = 64;
+const MAX_DIGIT = 15;
+const PACT_HELLO = "Mk3PAn3UowqTLEQfNlol6GsXPe-kuOWJSCU0cbgbcs8";
+const WORDLIST_SHA256 = "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda";
+const HASH_RE = /^[A-Za-z0-9_-]{43}$/;
+const K_ACCOUNT_RE = /^k:[0-9a-f]{64}$/;
+
+class VaultError extends Error {}
+
+// ---------------------------------------------------------------- Blake2b-256
+
+const M64 = (1n << 64n) - 1n;
+const IV = [
+  0x6a09e667f3bcc908n, 0xbb67ae8584caa73bn, 0x3c6ef372fe94f82bn, 0xa54ff53a5f1d36f1n,
+  0x510e527fade682d1n, 0x9b05688c2b3e6c1fn, 0x1f83d9abfb41bd6bn, 0x5be0cd19137e2179n,
+];
+const SIGMA = [
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+  [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+  [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+  [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+  [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+  [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+  [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+  [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+  [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+  [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+];
+const rotr = (x, n) => ((x >> n) | (x << (64n - n))) & M64;
+
+function compress(h, block, t, last) {
+  const m = new Array(16);
+  for (let i = 0; i < 16; i++) {
+    let w = 0n;
+    for (let b = 7; b >= 0; b--) w = (w << 8n) | BigInt(block[i * 8 + b]);
+    m[i] = w;
+  }
+  const v = h.concat(IV);
+  v[12] ^= t & M64;
+  v[13] ^= t >> 64n;
+  if (last) v[14] ^= M64;
+  const G = (a, b, c, d, x, y) => {
+    v[a] = (v[a] + v[b] + x) & M64; v[d] = rotr(v[d] ^ v[a], 32n);
+    v[c] = (v[c] + v[d]) & M64;     v[b] = rotr(v[b] ^ v[c], 24n);
+    v[a] = (v[a] + v[b] + y) & M64; v[d] = rotr(v[d] ^ v[a], 16n);
+    v[c] = (v[c] + v[d]) & M64;     v[b] = rotr(v[b] ^ v[c], 63n);
+  };
+  for (let r = 0; r < 12; r++) {
+    const s = SIGMA[r % 10];
+    G(0, 4, 8, 12, m[s[0]], m[s[1]]);   G(1, 5, 9, 13, m[s[2]], m[s[3]]);
+    G(2, 6, 10, 14, m[s[4]], m[s[5]]);  G(3, 7, 11, 15, m[s[6]], m[s[7]]);
+    G(0, 5, 10, 15, m[s[8]], m[s[9]]);  G(1, 6, 11, 12, m[s[10]], m[s[11]]);
+    G(2, 7, 8, 13, m[s[12]], m[s[13]]); G(3, 4, 9, 14, m[s[14]], m[s[15]]);
+  }
+  for (let i = 0; i < 8; i++) h[i] ^= v[i] ^ v[i + 8];
+}
+
+function blake2b256(bytes) {
+  const h = IV.slice();
+  h[0] ^= 0x01010020n; // digest length 32, no key
+  let offset = 0;
+  while (bytes.length - offset > 128) {
+    compress(h, bytes.subarray(offset, offset + 128), BigInt(offset + 128), false);
+    offset += 128;
+  }
+  const lastBlock = new Uint8Array(128);
+  lastBlock.set(bytes.subarray(offset));
+  compress(h, lastBlock, BigInt(bytes.length), true);
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 4; i++) for (let b = 0; b < 8; b++) out[i * 8 + b] = Number((h[i] >> BigInt(8 * b)) & 0xffn);
+  return out;
+}
+
+// ------------------------------------------------- hashing rules (as on chain)
+
+const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const utf8 = (s) => new TextEncoder().encode(s);
+
+function b64(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const n = (bytes[i] << 16) | ((bytes[i + 1] ?? 0) << 8) | (bytes[i + 2] ?? 0);
+    out += B64[n >> 18] + B64[(n >> 12) & 63];
+    if (i + 1 < bytes.length) out += B64[(n >> 6) & 63];
+    if (i + 2 < bytes.length) out += B64[n & 63];
+  }
+  return out;
+}
+
+/** Pact's (hash "<s>"). */
+const ph = (s) => b64(blake2b256(utf8(s)));
+
+/** Pact's (str-to-int 64 h) for a 43-character hash string. */
+function hashToInt(h) {
+  if (!HASH_RE.test(h)) throw new VaultError("Not a hash string");
+  let n = 0n;
+  for (const c of h) n = (n << 6n) | BigInt(B64.indexOf(c));
+  return n >> 2n; // 43 characters carry 258 bits; the last 2 are padding
+}
+
+/** The contract's DOMAIN: starts the hashed string of every vault id, key fingerprint and withdrawal digest. */
+const domainOf = (networkId, module) => `${VERSION}|${networkId}|${module}`;
+const keyPrefix = (chainId, salt, counter) => `${VERSION}|${chainId}|${salt}|${counter}|`;
+const vaultIdOf = (domain, chainId, salt, fp) => ph(`${domain}|vault|${chainId}|${salt}|${fp}`);
+
+// ---------------------------------------------------------- strict input rules
+// Every value that goes into a hashed string has exactly one accepted spelling.
+// Anything else is refused before any key is derived or any signature is made.
+
+const text = (value, what) => {
+  if (typeof value !== "string") throw new VaultError(`${what} must be text`);
+  if (!value.isWellFormed()) throw new VaultError(`${what} contains a broken character`);
+  return value;
+};
+/** A whole number from 0 to 2^53 - 1, as a number (not text, not a fraction). */
+function wholeNumber(value, what) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new VaultError(`${what} must be a whole number`);
+  return value;
+}
+const NETWORK_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+const CHAIN_RE = /^(0|[1-9][0-9]{0,2})$/;
+const MODULE_RE = /^[A-Za-z0-9_.-]{1,120}$/;
+const AMOUNT_RE = /^(0|[1-9][0-9]{0,14})(?:\.([0-9]{1,12}))?$/;
+
+function amountUnits(amount) {
+  const m = AMOUNT_RE.exec(text(amount, "Amount"));
+  if (!m) throw new VaultError("Amount must be a plain number with at most 12 decimals");
+  const units = BigInt(m[1]) * 10n ** 12n + BigInt((m[2] ?? "").padEnd(12, "0"));
+  if (units <= 0n) throw new VaultError("Amount must be positive");
+  return units;
+}
+
+/** The one way an amount is written in a request, e.g. 1500000000000n -> "1.5". */
+function amountText(units) {
+  const whole = units / 10n ** 12n, frac = (units % 10n ** 12n).toString().padStart(12, "0").replace(/0+$/, "");
+  return `${whole}.${frac || "0"}`;
+}
+
+const messageDigest = (domain, chainId, vaultId, counter, recipient, amount, nextFp) =>
+  ph(`${domain}|withdraw|${chainId}|${vaultId}|${counter}|${recipient}|${amountUnits(amount)}|${nextFp}`);
+
+function digits(digest) {
+  const m = hashToInt(digest);
+  const msg = [];
+  for (let k = 0; k < MSG_CHAINS; k++) msg.push(Number((m >> BigInt(4 * k)) & 15n));
+  const c = msg.reduce((acc, d) => acc + (MAX_DIGIT - d), 0);
+  return msg.concat([c & 15, (c >> 4) & 15, (c >> 8) & 15]);
+}
+
+function walk(prefix, i, from, to, x) {
+  const p = `${prefix}${i}|`;
+  for (let j = from; j < to; j++) x = ph(`${p}${j}|${x}`);
+  return x;
+}
+
+const fingerprintOfEnds = (domain, prefix, ends) => ph(domain + "|" + prefix + "pk|" + ends.join(""));
+
+/** Mirror of the contract's signature-fingerprint. */
+function signatureFingerprint(domain, chainId, salt, counter, digest, signature) {
+  if (signature.length !== CHAINS) throw new VaultError("Signature must have exactly 67 elements");
+  if (!signature.every((x) => HASH_RE.test(x))) throw new VaultError("Bad signature element");
+  const prefix = keyPrefix(chainId, salt, counter);
+  const ds = digits(digest);
+  return fingerprintOfEnds(domain, prefix, signature.map((x, i) => walk(prefix, i, ds[i], MAX_DIGIT, x)));
+}
+
+// --------------------------------------------------- phrase and key derivation
+
+const subtle = globalThis.crypto.subtle;
+const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+const bits8 = (byte) => byte.toString(2).padStart(8, "0");
+
+async function loadWordlist(list) {
+  if (hex(new Uint8Array(await subtle.digest("SHA-256", utf8(list)))) !== WORDLIST_SHA256)
+    throw new VaultError("This is not the standard BIP39 word list");
+  return list.split(/\s+/).filter(Boolean);
+}
+
+async function newPhrase(words) {
+  const entropy = globalThis.crypto.getRandomValues(new Uint8Array(32));
+  const check = new Uint8Array(await subtle.digest("SHA-256", entropy))[0];
+  const bits = Array.from(entropy, bits8).join("") + bits8(check);
+  const out = [];
+  for (let k = 0; k < 264; k += 11) out.push(words[parseInt(bits.slice(k, k + 11), 2)]);
+  return out.join(" ");
+}
+
+async function checkPhrase(words, phrase) {
+  // English words only: letters a to z, separated by plain spaces or line breaks.
+  if (!/^[A-Za-z \t\r\n]*$/.test(text(phrase, "The recovery phrase")))
+    throw new VaultError("The recovery phrase may contain only the letters a to z and spaces");
+  const parts = phrase.toLowerCase().split(/[ \t\r\n]+/).filter(Boolean);
+  if (parts.length !== 24) throw new VaultError("The recovery phrase must have 24 words");
+  let bits = "";
+  for (const w of parts) {
+    const idx = words.indexOf(w);
+    if (idx < 0) throw new VaultError("The recovery phrase contains a word that is not in the list");
+    bits += idx.toString(2).padStart(11, "0");
+  }
+  const entropy = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) entropy[i] = parseInt(bits.slice(i * 8, i * 8 + 8), 2);
+  const check = new Uint8Array(await subtle.digest("SHA-256", entropy))[0];
+  if (bits8(check) !== bits.slice(256)) throw new VaultError("The recovery phrase checksum is wrong (typo?)");
+  return parts.join(" ");
+}
+
+class Vault {
+  /** All keys of one vault. Network id, chain id, module name and vault number are part of the derivation. */
+  static async create(words, phrase, networkId, chainId, module, vaultNumber = 0) {
+    const clean = await checkPhrase(words, phrase);
+    if (!NETWORK_RE.test(text(networkId, "Network id"))) throw new VaultError("Bad network id");
+    if (!CHAIN_RE.test(text(chainId, "Chain id"))) throw new VaultError("Chain id must be a number from 0 to 999, written without leading zeros");
+    if (!MODULE_RE.test(text(module, "Module name"))) throw new VaultError("Bad module name");
+    wholeNumber(vaultNumber, "Vault number");
+    const key = await subtle.importKey("raw", utf8(clean), "PBKDF2", false, ["deriveBits"]);
+    const seed = new Uint8Array(await subtle.deriveBits(
+      { name: "PBKDF2", salt: utf8("mnemonic"), iterations: 2048, hash: "SHA-512" }, key, 512));
+    const v = new Vault();
+    v.networkId = networkId;
+    v.chainId = chainId;
+    v.module = module;
+    v.domain = domainOf(networkId, module);
+    v._secret = ph(`${VERSION}|secret|${b64(seed)}|${networkId}|${chainId}|${module}|${vaultNumber}`);
+    v.salt = ph(`${VERSION}|salt|${v._secret}`);
+    v._fps = new Map();
+    v.vaultId = vaultIdOf(v.domain, chainId, v.salt, v.fingerprint(0));
+    return v;
+  }
+
+  _sk(counter, i) { return ph(`${VERSION}|sk|${this._secret}|${counter}|${i}`); }
+
+  fingerprint(counter) {
+    wholeNumber(counter, "Key number");
+    if (!this._fps.has(counter)) {
+      const prefix = keyPrefix(this.chainId, this.salt, counter);
+      const ends = [];
+      for (let i = 0; i < CHAINS; i++) ends.push(walk(prefix, i, 0, MAX_DIGIT, this._sk(counter, i)));
+      this._fps.set(counter, fingerprintOfEnds(this.domain, prefix, ends));
+    }
+    return this._fps.get(counter);
+  }
+
+  /** What withdrawal number `counter` would sign, without signing: the vault's digest and the next key. */
+  plan(counter, recipient, amount) {
+    wholeNumber(counter, "Key number");
+    if (!K_ACCOUNT_RE.test(text(recipient, "Recipient"))) throw new VaultError("Recipient must be a k: account (k: + 64 hex characters)");
+    const nextFp = this.fingerprint(counter + 1);
+    return { "vault-id": this.vaultId, counter, recipient, amount: amountText(amountUnits(amount)), "next-fingerprint": nextFp,
+      digest: messageDigest(this.domain, this.chainId, this.vaultId, counter, recipient, amount, nextFp) };
+  }
+
+  /** Sign withdrawal number `counter`. The caller must enforce the one-time rule first. */
+  sign(counter, recipient, amount) {
+    wholeNumber(counter, "Key number");
+    if (!K_ACCOUNT_RE.test(text(recipient, "Recipient"))) throw new VaultError("Recipient must be a k: account (k: + 64 hex characters)");
+    const nextFp = this.fingerprint(counter + 1);
+    const digest = messageDigest(this.domain, this.chainId, this.vaultId, counter, recipient, amount, nextFp);
+    const prefix = keyPrefix(this.chainId, this.salt, counter);
+    const ds = digits(digest);
+    const signature = ds.map((d, i) => walk(prefix, i, 0, d, this._sk(counter, i)));
+    if (signatureFingerprint(this.domain, this.chainId, this.salt, counter, digest, signature) !== this.fingerprint(counter))
+      throw new VaultError("Internal error: signature does not verify");
+    return {
+      "vault-id": this.vaultId, counter, recipient, amount: amountText(amountUnits(amount)),
+      "next-fingerprint": nextFp, digest, signature,
+    };
+  }
+}
+
+return { VERSION, CHAINS, PACT_HELLO, WORDLIST_SHA256, VaultError, blake2b256, b64, ph, hashToInt, domainOf, keyPrefix, vaultIdOf, wholeNumber, amountUnits, amountText, messageDigest, digits, signatureFingerprint, loadWordlist, newPhrase, checkPhrase, Vault };
+})();
+// Kuantum Recovery: move everything out of a Kuantum vault with the 24 recovery words alone.
+//
+// It follows the same rules as the Kuantum wallet:
+//   - the vault's key number, salt and fingerprint are read from the chain and checked against the words;
+//   - a one-time key signs only the payment reserved for it on chain (free.kuantum-reservations),
+//     and only after that reservation is final (identical at the tip and DEPTH blocks back) on EVERY node used;
+//   - a reservation found for the current key is always completed as reserved, never replaced.
+// Everything is built, hashed and signed in this page. Nodes only receive finished transactions.
+// No dependencies besides kqv.js.
+
+
+const CONFIG = /*CONFIG*/{
+  "network": "mainnet01",
+  "chain": "1",
+  "chains": ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19"],
+  "vaultModule": "free.quantum-vault-v2",
+  "vaultHash": "AWjwOnxmPuzZb0vlF0ypTHov6H-osQBQMfOJoNKH-X4",
+  "reservations": "free.kuantum-reservations",
+  "reservationsHash": "miXOdU3AyH9s0_puns7xA_KSiQtIS6PFtUs0173YTec",
+  "depth": 20,
+  "gasPrice": 0.000001,
+  "nodes": ["https://api.chainweb-community.org", "https://chainweb.eckowallet.com"],
+  "pollMs": 10000,
+  "finalityTimeoutMs": 3600000
+}/*END CONFIG*/;
+
+const RESERVE_GAS = 2500;      // a reservation uses about 400
+const WITHDRAW_GAS = 20000;    // a vault payment uses about 10,000 to 13,000
+const UNIT = 10n ** 12n;       // 1 KDA in the smallest unit the coin contract keeps (12 decimals)
+const SWEEP_STEP = 10n ** 6n;         // plain transfers move whole millionths of a KDA (6 decimals)
+const HASH_RE = /^[A-Za-z0-9_-]{43}$/;
+const K_RE = /^k:[0-9a-f]{64}$/;
+
+const enc = new TextEncoder();
+const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const plain = (v) => (v && typeof v === "object" && ("decimal" in v || "int" in v) ? String(v.decimal ?? v.int) : v);
+const int = (n) => ({ int: n });
+const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+function unb64(text) {
+  let bits = 0, have = 0; const out = [];
+  for (const c of text) {
+    const v = B64.indexOf(c);
+    if (v < 0) throw new Error("bad base64");
+    bits = (bits << 6) | v; have += 6;
+    if (have >= 8) { have -= 8; out.push((bits >> have) & 255); }
+  }
+  return Uint8Array.from(out);
+}
+
+// ------------------------------------------------------------------ keys
+
+const PKCS8_ED25519 = Uint8Array.from([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20]);
+
+/** Kuantum's ordinary Ed25519 keys ("fee" and "intake"), exactly as the wallet derives them. See SPEC.md. */
+async function ordinaryKey(purpose, words, phrase, network, chain) {
+  if (!["fee", "intake"].includes(purpose)) throw new Error("unknown key");
+  const subtle = globalThis.crypto.subtle;
+  const clean = await kqv.checkPhrase(words, phrase);
+  const base = await subtle.importKey("raw", enc.encode(clean), "PBKDF2", false, ["deriveBits"]);
+  const seed = new Uint8Array(await subtle.deriveBits({ name: "PBKDF2", salt: enc.encode("mnemonic"), iterations: 2048, hash: "SHA-512" }, base, 512));
+  const secret = unb64(kqv.ph(`kuantum1|${purpose}|${kqv.b64(seed)}|${network}|${chain}`));   // 32 bytes
+  const pkcs8 = new Uint8Array(PKCS8_ED25519.length + 32);
+  pkcs8.set(PKCS8_ED25519); pkcs8.set(secret, PKCS8_ED25519.length);
+  let open, key;
+  try {
+    open = await subtle.importKey("pkcs8", pkcs8, { name: "Ed25519" }, true, ["sign"]);
+    key = await subtle.importKey("pkcs8", pkcs8, { name: "Ed25519" }, false, ["sign"]);
+  } catch { throw new Error("This browser cannot sign with Ed25519 keys. Use a current version of Chrome, Edge, Firefox or Safari."); }
+  const publicKey = hex(unb64((await subtle.exportKey("jwk", open)).x));
+  if (!/^[0-9a-f]{64}$/.test(publicKey)) throw new Error("The key could not be made.");
+  return { purpose, publicKey, account: `k:${publicKey}`, sign: async (bytes) => hex(new Uint8Array(await subtle.sign({ name: "Ed25519" }, key, bytes))) };
+}
+
+/** Pact 5's principal for the vault's coin account: hash of the qualified capability name and its arguments. */
+const vaultAddress = (module, vaultId) => `c:${kqv.ph(`${module}.VAULT${JSON.stringify(vaultId)}`)}`;
+
+/** Every key Kuantum makes from these words: the vault (one-time keys), the fee key and the receiving address. */
+async function deriveKeys(words, phrase, cfg = CONFIG) {
+  const vault = await kqv.Vault.create(words, phrase, cfg.network, cfg.chain, cfg.vaultModule);
+  const fee = await ordinaryKey("fee", words, phrase, cfg.network, cfg.chain);
+  const intake = await ordinaryKey("intake", words, phrase, cfg.network, cfg.chain);
+  return { vault, fee, intake, vaultId: vault.vaultId, vaultAccount: vaultAddress(cfg.vaultModule, vault.vaultId) };
+}
+
+// ------------------------------------------------------------------ amounts
+
+const BALANCE_RE = /^([0-9]{1,15})(?:\.([0-9]{1,16}))?(?:[eE]([+-]?[0-9]{1,2}))?$/;
+
+/** A balance as the node writes it (decimal text, a number, or {decimal}), in units of 10^-12 KDA. */
+function toUnits(value) {
+  const text = String(plain(value));
+  const m = BALANCE_RE.exec(text);
+  if (!m || m[0] !== text) throw new Error(`The network sent an unreadable amount (${text.slice(0, 40)}).`);
+  const fraction = m[2] ?? "";
+  const shift = 12 + Number(m[3] ?? 0) - fraction.length;
+  const coefficient = BigInt(m[1] + fraction);
+  const factor = 10n ** BigInt(Math.abs(shift));
+  return shift < 0 ? coefficient / factor : coefficient * factor;   // anything below 10^-12 is dropped
+}
+
+/** Units as plain decimal text, e.g. 1500000000000n -> "1.5". */
+const kda = (units) => kqv.amountText(units);
+const feeUnits = (gasLimit, cfg) => BigInt(Math.round(gasLimit * cfg.gasPrice * 1e12));
+
+// ------------------------------------------------------------------ the network
+
+/** One node. post(chain, path, body) returns the node's JSON answer. */
+function node(base, cfg = CONFIG, fetchImpl = (...a) => globalThis.fetch(...a)) {
+  const root = base.replace(/\/+$/, "");
+  if (!/^https?:\/\/[^\s/]+(\/[^\s]*)?$/.test(root)) throw new Error(`Not a node address: ${base}`);
+  return {
+    base: root,
+    async post(chain, path, body) {
+      const url = `${root}/chainweb/0.0/${cfg.network}/chain/${chain}/pact/api/v1/${path}`;
+      let response;
+      try {
+        response = await fetchImpl(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      } catch { throw new Error(`Could not reach ${root}.`); }
+      const text = await response.text();
+      if (!response.ok) throw new Error(`${root} answered ${response.status}: ${text.slice(0, 200)}`);
+      try { return JSON.parse(text); } catch { throw new Error(`${root} sent an unreadable answer.`); }
+    },
+  };
+}
+
+/** A finished Pact command { cmd, hash, sigs }. With no signer it is a read that changes nothing. */
+async function buildCommand(cfg, chain, code, data, signer = null, gasLimit = 150000, caps = []) {
+  const cmd = JSON.stringify({
+    networkId: cfg.network,
+    payload: { exec: { code, data } },
+    signers: signer ? [{ pubKey: signer.publicKey, clist: [{ name: "coin.GAS", args: [] }, ...caps] }] : [],
+    meta: { chainId: chain, sender: signer ? signer.account : "", gasLimit, gasPrice: cfg.gasPrice, ttl: 900,
+      creationTime: Math.floor(Date.now() / 1000) - 30 },
+    nonce: `kuantum-recovery-${Date.now()}-${hex(globalThis.crypto.getRandomValues(new Uint8Array(6)))}`,
+  });
+  const digest = kqv.blake2b256(enc.encode(cmd));
+  return { cmd, hash: kqv.b64(digest), sigs: signer ? [{ sig: await signer.sign(digest) }] : [] };
+}
+
+const errorText = (e) => (e && typeof e === "object" && typeof e.message === "string" ? e.message : typeof e === "string" ? e : "refused").slice(0, 300);
+
+// ------------------------------------------------------------------ recovery
+
+class Recovery {
+  /** nodes: node() objects, at least two for real use. log(text) reports progress. */
+  constructor(keys, nodes, cfg = CONFIG, log = () => {}) {
+    if (!nodes.length) throw new Error("No node given.");
+    this.keys = keys; this.nodes = nodes; this.cfg = cfg; this.log = log;
+    this.R = cfg.reservations; this.M = cfg.vaultModule;
+  }
+
+  async read(n, chain, code, data = {}, depth = 0) {
+    const path = `local?preflight=false&signatureVerification=false${depth ? `&rewindDepth=${depth}` : ""}`;
+    const out = await n.post(chain, path, await buildCommand(this.cfg, chain, code, data));
+    const r = out && out.result;
+    if (!r || (r.status !== "success" && r.status !== "failure")) throw new Error(`${n.base} sent an unreadable answer.`);
+    return r.status === "success" ? { ok: true, data: r.data } : { ok: false, error: errorText(r.error) };
+  }
+
+  /** Every node must run the exact locked contracts this tool was written for, DEPTH blocks back. */
+  async checkContracts() {
+    const code = `[(at "hash" (describe-module "${this.M}")) (at "hash" (describe-module "${this.R}")) (at 'block-height (chain-data))]`;
+    const heights = [];
+    for (const n of this.nodes) {
+      const got = await this.read(n, this.cfg.chain, code, {}, this.cfg.depth);
+      if (!got.ok || !Array.isArray(got.data)) throw new Error(`${n.base} could not describe the vault contracts.`);
+      if (got.data[0] !== this.cfg.vaultHash || got.data[1] !== this.cfg.reservationsHash)
+        throw new Error(`${n.base} reports different contracts than the locked Kuantum ones. Stopping.`);
+      heights.push(Number(plain(got.data[2])));
+    }
+    return heights;
+  }
+
+  /** The vault as the chain sees it, checked against the words. */
+  async vaultState(n = this.nodes[0]) {
+    const id = { "vault-id": this.keys.vaultId };
+    const there = await this.read(n, this.cfg.chain, `(try "absent" (let ((v (${this.M}.get-vault (read-string "vault-id")))) "present"))`, id);
+    if (!there.ok || !["absent", "present"].includes(there.data)) throw new Error("Could not read the vault from the network.");
+    if (there.data === "absent") return { exists: false };
+    const got = await this.read(n, this.cfg.chain, `(${this.M}.get-vault (read-string "vault-id"))`, id);
+    const s = got.data;
+    if (!got.ok || !s || typeof s.account !== "string") throw new Error("The network sent an unreadable vault.");
+    const counter = Number(plain(s.counter));
+    if (!Number.isSafeInteger(counter) || counter < 0) throw new Error("The network sent an unreadable key number.");
+    if (s.account !== this.keys.vaultAccount) throw new Error("The vault's account on chain is not the one these words make. Stopping.");
+    if (s.salt !== this.keys.vault.salt || s.fingerprint !== this.keys.vault.fingerprint(counter))
+      throw new Error("The vault on chain does not match these words for its current key. Stopping.");
+    const bal = await this.read(n, this.cfg.chain, `(try 0.0 (coin.get-balance (read-string "a")))`, { a: s.account });
+    if (!bal.ok) throw new Error("Could not read the vault's balance.");
+    return { exists: true, account: s.account, counter, balance: toUnits(bal.data) };
+  }
+
+  /**
+   * A record read on every node at the tip and DEPTH blocks back.
+   * Returns { present: false } | { present: true, final: false } | { present: true, final: true, record }.
+   * Nodes that disagree about a final record stop everything.
+   */
+  async finalRecord(getter, args, check) {
+    const atDepth = async (n, depth) => {
+      const there = await this.read(n, this.cfg.chain, `(try "absent" (let ((r ${getter})) "present"))`, args, depth);
+      if (!there.ok || !["absent", "present"].includes(there.data)) throw new Error(`${n.base}: could not read the record.`);
+      if (there.data === "absent") return null;
+      const got = await this.read(n, this.cfg.chain, getter, args, depth);
+      const record = got.ok ? check(got.data) : null;
+      if (!record) throw new Error(`${n.base}: the record is unreadable. Not signing.`);
+      return JSON.stringify(record);
+    };
+    const seen = [];
+    for (const n of this.nodes) seen.push({ tip: await atDepth(n, 0), deep: await atDepth(n, this.cfg.depth) });
+    if (seen.every((s) => s.tip === null && s.deep === null)) return { present: false };
+    const deep = seen.map((s) => s.deep).filter((d) => d !== null);
+    if (new Set(deep).size > 1) throw new Error("The nodes disagree about this record. Not signing.");
+    const final = seen.every((s) => s.deep !== null && s.tip === s.deep);
+    return final ? { present: true, final: true, record: JSON.parse(seen[0].deep) } : { present: true, final: false };
+  }
+
+  reservation(counter) {
+    const owner = this.keys.fee.account, vid = this.keys.vaultId;
+    return this.finalRecord(`(${this.R}.get-reservation (read-string "owner") (read-string "vault-id") (read-integer "counter"))`,
+      { owner, "vault-id": vid, counter }, (r) => (
+        r && r.owner === owner && r["vault-id"] === vid && Number(plain(r.counter)) === counter && K_RE.test(r.recipient) &&
+        HASH_RE.test(r["next-fingerprint"]) && HASH_RE.test(r.digest)
+          ? { counter, recipient: r.recipient, amount: kda(toUnits(r.amount)), nextFingerprint: r["next-fingerprint"], digest: r.digest } : null));
+  }
+
+  registration() {
+    const owner = this.keys.fee.account, vid = this.keys.vaultId;
+    return this.finalRecord(`(${this.R}.get-registration (read-string "owner") (read-string "vault-id"))`,
+      { owner, "vault-id": vid }, (r) => (r && r.owner === owner && r["vault-id"] === vid && ["new", "legacy"].includes(r.kind)
+        ? { kind: r.kind, counter: Number(plain(r.counter)) } : null));
+  }
+
+  /** Balances of the fee key and the receiving address on every chain (units; null = no account there). */
+  async smallBalances() {
+    const out = [];
+    const { fee, intake } = this.keys;
+    for (const chain of this.cfg.chains) {
+      const got = await this.read(this.nodes[0], chain,
+        `[(try -1.0 (coin.get-balance (read-string "f"))) (try -1.0 (coin.get-balance (read-string "i")))]`, { f: fee.account, i: intake.account });
+      if (!got.ok || !Array.isArray(got.data)) throw new Error(`Could not read balances on chain ${chain}.`);
+      const [f, i] = got.data.map((v) => (String(plain(v)).startsWith("-") ? null : toUnits(v)));
+      out.push({ chain, fee: f, intake: i });
+    }
+    return out;
+  }
+
+  /** Where KDA may go: "absent" (a new account will be made), "match" (exists with the same key) or "mismatch" (refused). */
+  async destinationStatus(destination, chain = this.cfg.chain) {
+    if (!K_RE.test(destination)) throw new Error("The destination must be a k: address (k: followed by 64 characters 0-9 and a-f).");
+    const got = await this.read(this.nodes[0], chain, `(let ((expected (read-keyset "expected"))) (try "absent" ` +
+      `(if (= (at "guard" (coin.details (read-string "recipient"))) expected) "match" "mismatch")))`,
+      { recipient: destination, expected: { keys: [destination.slice(2)], pred: "keys-all" } });
+    if (!got.ok || !["absent", "match", "mismatch"].includes(got.data)) throw new Error("Could not check the destination address.");
+    return got.data;
+  }
+
+  /** Everything the words control, read from the chain. */
+  async scan() {
+    const heights = await this.checkContracts();
+    const vault = await this.vaultState();
+    let registration = { present: false }, reservation = { present: false };
+    if (vault.exists) {
+      registration = await this.registration();
+      reservation = await this.reservation(vault.counter);
+    }
+    return { heights, vault, registration, reservation, small: await this.smallBalances() };
+  }
+
+  // -------------------------------------------------------------- sending
+
+  /** Send a signed command and wait for its result on any node. Returns the receipt, or null if it expired unseen. */
+  async submit(chain, command, label) {
+    let sent = false, lastError = null;
+    for (const n of this.nodes) {
+      try {
+        const out = await n.post(chain, "send", { cmds: [command] });
+        if (!Array.isArray(out?.requestKeys) || out.requestKeys[0] !== command.hash) throw new Error("no acknowledgement");
+        sent = true; break;
+      } catch (e) { lastError = e; }
+    }
+    if (!sent) throw new Error(`${label}: no node accepted the transaction (${errorText(lastError)}).`);
+    this.log(`${label}: sent, request key ${command.hash}`);
+    const expires = (JSON.parse(command.cmd).meta.creationTime + 900) * 1000 + 120000;
+    while (Date.now() < expires) {
+      for (const n of this.nodes) {
+        try {
+          const out = await n.post(chain, "poll", { requestKeys: [command.hash] });
+          const r = out && out[command.hash];
+          if (r && r.result && ["success", "failure"].includes(r.result.status)) return r;
+        } catch { /* try the next node */ }
+      }
+      await sleep(this.cfg.pollMs);
+    }
+    return null;
+  }
+
+  async preflight(chain, command) {
+    const out = await this.nodes[0].post(chain, "local?preflight=true&signatureVerification=true", command);
+    const r = out?.preflightResult ?? out;
+    if (r?.result?.status !== "success") throw new Error(errorText(r?.result?.error));
+    return Number(r.gas) || 0;
+  }
+
+  async feeBalance(chain = this.cfg.chain) {
+    const got = await this.read(this.nodes[0], chain, `(try -1.0 (coin.get-balance (read-string "a")))`, { a: this.keys.fee.account });
+    if (!got.ok) throw new Error("Could not read the fee key's balance.");
+    return String(plain(got.data)).startsWith("-") ? 0n : toUnits(got.data);
+  }
+
+  /** Plain transfer of AMOUNT units from one of the ordinary keys, which pays its own fee. */
+  async transfer(key, chain, to, units, gasLimit, label) {
+    const amount = kda(units);
+    const cap = { name: "coin.TRANSFER", args: [key.account, to, Number(amount)] };
+    const command = await buildCommand(this.cfg, chain, `(coin.transfer-create (read-string "s") (read-string "r") (read-keyset "g") (read-decimal "a"))`,
+      { s: key.account, r: to, g: { keys: [to.slice(2)], pred: "keys-all" }, a: { decimal: amount } }, key, gasLimit, [cap]);
+    const receipt = await this.submit(chain, command, label);
+    if (!receipt) throw new Error(`${label}: the transaction expired before it was included. Nothing moved; run again.`);
+    if (receipt.result.status !== "success") throw new Error(`${label}: ${errorText(receipt.result.error)}`);
+    return receipt;
+  }
+
+  /** Move everything an ordinary key holds on CHAIN to DESTINATION, less the network fee. */
+  async sweep(key, chain, destination, label) {
+    const got = await this.read(this.nodes[0], chain, `(try -1.0 (coin.get-balance (read-string "a")))`, { a: key.account });
+    if (!got.ok || String(plain(got.data)).startsWith("-")) return null;
+    const balance = toUnits(got.data);
+    // A first guess for the trial, then the real fee from the gas the trial used.
+    const trialUnits = ((balance - feeUnits(5000, this.cfg)) / SWEEP_STEP) * SWEEP_STEP;
+    if (trialUnits <= 0n) { this.log(`${label}: ${kda(balance)} KDA is too little to cover the network fee; left in place.`); return null; }
+    const trialAmount = kda(trialUnits);
+    const trial = await buildCommand(this.cfg, chain, `(coin.transfer-create (read-string "s") (read-string "r") (read-keyset "g") (read-decimal "a"))`,
+      { s: key.account, r: destination, g: { keys: [destination.slice(2)], pred: "keys-all" }, a: { decimal: trialAmount } },
+      key, 5000, [{ name: "coin.TRANSFER", args: [key.account, destination, Number(trialAmount)] }]);
+    const gas = await this.preflight(chain, trial);
+    const gasLimit = Math.min(5000, Math.ceil(gas * 1.25) + 100);
+    const units = ((balance - feeUnits(gasLimit, this.cfg)) / SWEEP_STEP) * SWEEP_STEP;
+    if (units <= 0n) { this.log(`${label}: ${kda(balance)} KDA is too little to cover the network fee; left in place.`); return null; }
+    await this.transfer(key, chain, destination, units, gasLimit, label);
+    this.log(`${label}: moved ${kda(units)} KDA.`);
+    return units;
+  }
+
+  /** Wait until the reservation for COUNTER is final on every node. */
+  async waitFinal(counter) {
+    const until = Date.now() + this.cfg.finalityTimeoutMs;
+    let said = false;
+    while (Date.now() < until) {
+      const r = await this.reservation(counter);
+      if (r.present && r.final) return r.record;
+      if (!said) { this.log(`Key ${counter}: waiting until the reservation is final on every node (${this.cfg.depth} blocks, about 10 minutes)…`); said = true; }
+      await sleep(Math.max(this.cfg.pollMs, 1000) * 3);
+    }
+    throw new Error(`Key ${counter}: the reservation did not become final in time. Nothing was signed. Run the tool again later; it continues where it stopped.`);
+  }
+
+  /** The fee key must hold enough for one reservation and one payment; top it up from the receiving address if possible. */
+  async ensureFee(need) {
+    const have = await this.feeBalance();
+    if (have >= need) return;
+    const intake = await this.read(this.nodes[0], this.cfg.chain, `(try -1.0 (coin.get-balance (read-string "a")))`, { a: this.keys.intake.account });
+    const intakeUnits = intake.ok && !String(plain(intake.data)).startsWith("-") ? toUnits(intake.data) : 0n;
+    const topUp = ((need - have + feeUnits(5000, this.cfg)) / SWEEP_STEP + 1n) * SWEEP_STEP;
+    if (intakeUnits >= topUp + feeUnits(5000, this.cfg)) {
+      this.log(`The fee key holds ${kda(have)} KDA; moving ${kda(topUp)} KDA to it from the receiving address to pay the network fees.`);
+      await this.transfer(this.keys.intake, this.cfg.chain, this.keys.fee.account, topUp, 5000, "Fee top-up");
+      return;
+    }
+    const e = new Error(`The fee key needs at least ${kda(need)} KDA on chain ${this.cfg.chain} to pay the network fees, and holds ${kda(have)}. ` +
+      `Send about 0.05 KDA to ${this.keys.fee.account} on chain ${this.cfg.chain} from any wallet, then run again.`);
+    e.needsFee = true;
+    throw e;
+  }
+
+  /**
+   * Empty the vault into DESTINATION. A payment already reserved for the current key is completed first,
+   * exactly as reserved (that is the only payment the key may ever sign); the rest then goes to DESTINATION.
+   */
+  async drainVault(destination) {
+    const v = this.keys.vault;
+    const need = feeUnits(RESERVE_GAS, this.cfg) + feeUnits(WITHDRAW_GAS, this.cfg);
+    for (let round = 0; round < 6; round++) {
+      const state = await this.vaultState();
+      if (!state.exists) throw new Error("No vault exists for these words.");
+      if (state.balance === 0n) { this.log("The vault is empty."); return; }
+      const counter = state.counter;
+      let res = await this.reservation(counter);
+      if (!res.present) {
+        const reg = await this.registration();
+        if (!reg.present || !reg.final) throw new Error("This vault is not registered for payment reservations under these words, so nothing will be signed. Vaults opened by Kuantum are always registered.");
+        const amount = kda(state.balance);
+        const plan = v.plan(counter, destination, amount);
+        await this.ensureFee(need);
+        const cap = { name: `${this.R}.RESERVE`, args: [this.keys.fee.account, this.keys.vaultId, int(counter), plan.digest] };
+        const code = `(${this.R}.reserve (read-string "owner") (read-string "vault-id") (read-integer "counter") ` +
+          `(read-string "recipient") (read-decimal "amount") (read-string "next-fingerprint"))`;
+        const data = { owner: this.keys.fee.account, "vault-id": this.keys.vaultId, counter, recipient: destination,
+          amount: { decimal: amount }, "next-fingerprint": plan["next-fingerprint"] };
+        const command = await buildCommand(this.cfg, this.cfg.chain, code, data, this.keys.fee, RESERVE_GAS, [cap]);
+        await this.preflight(this.cfg.chain, command);
+        this.log(`Key ${counter}: reserving ${amount} KDA for ${destination}.`);
+        const receipt = await this.submit(this.cfg.chain, command, `Key ${counter} reservation`);
+        if (!receipt) throw new Error(`Key ${counter}: the reservation expired before it was included. Nothing was signed; run again.`);
+        if (receipt.result.status !== "success") {
+          // Another device may have reserved this key in the meantime; read the chain again instead of guessing.
+          this.log(`Key ${counter}: the reservation was refused (${errorText(receipt.result.error)}). Reading the chain again.`);
+          continue;
+        }
+        res = { present: true, final: false };
+      }
+      const r = res.final ? res.record : await this.waitFinal(counter);
+      // The reservation decides the payment. It must be one these words can sign safely.
+      if (r.nextFingerprint !== v.fingerprint(counter + 1)) throw new Error(`Key ${counter}: the reservation names a next key these words do not make. Not signing.`);
+      const planned = v.plan(counter, r.recipient, r.amount);
+      if (planned.digest !== r.digest) throw new Error(`Key ${counter}: the reservation's digest does not match. Not signing.`);
+      if (toUnits(r.amount) > state.balance) throw new Error(`Key ${counter}: the reserved payment (${r.amount} KDA) is more than the vault holds. Not signing.`);
+      if (r.recipient !== destination) this.log(`Key ${counter} was already reserved for ${r.amount} KDA to ${r.recipient}. That payment is completed first, as reserved; the rest follows to your destination.`);
+      const status = await this.destinationStatus(r.recipient);
+      if (status === "mismatch") throw new Error(`Key ${counter}: the reserved recipient ${r.recipient} exists with a different key, so the payment would fail. Not signing.`);
+      const fresh = await this.vaultState();
+      if (fresh.counter !== counter) continue;   // another device completed it; start over from the chain
+      await this.ensureFee(feeUnits(WITHDRAW_GAS, this.cfg));
+      const signed = v.sign(counter, r.recipient, r.amount);
+      if (signed.digest !== r.digest) throw new Error("Internal error: the signature is not for the reserved payment.");
+      const code = `(${this.M}.withdraw (read-string "vault-id") (read-string "recipient") (read-keyset "recipient-guard") ` +
+        `(read-decimal "amount") (read-string "next-fingerprint") (read-msg "signature"))`;
+      const data = { "vault-id": this.keys.vaultId, recipient: r.recipient, "recipient-guard": { keys: [r.recipient.slice(2)], pred: "keys-all" },
+        amount: { decimal: signed.amount }, "next-fingerprint": signed["next-fingerprint"], signature: signed.signature };
+      // Same message, same signature: sending it again in a new command if one expires is safe.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const command = await buildCommand(this.cfg, this.cfg.chain, code, data, this.keys.fee, WITHDRAW_GAS, []);
+        this.log(`Key ${counter}: sending ${signed.amount} KDA to ${r.recipient}.`);
+        const receipt = await this.submit(this.cfg.chain, command, `Key ${counter} payment`);
+        if (receipt && receipt.result.status === "success") { this.log(`Key ${counter}: payment confirmed.`); break; }
+        const after = await this.vaultState();
+        if (after.counter > counter) break;   // included through another command or device
+        if (receipt) throw new Error(`Key ${counter}: the payment failed: ${errorText(receipt.result.error)}`);
+        this.log(`Key ${counter}: the payment expired unseen; sending the same signed payment again.`);
+      }
+    }
+    throw new Error("The vault still holds KDA after several rounds. Run the tool again.");
+  }
+
+  /** Everything: the vault first (the fee key pays its fees), then the receiving address, then the fee key itself. */
+  async recoverAll(destination) {
+    if (!K_RE.test(destination)) throw new Error("The destination must be a k: address.");
+    if (destination === this.keys.fee.account || destination === this.keys.intake.account)
+      throw new Error("That is one of this phrase's own Kuantum keys. Choose an address from another wallet.");
+    if (await this.destinationStatus(destination) === "mismatch")
+      throw new Error("That address exists with a different key, so KDA sent there would fail. Check the address.");
+    await this.checkContracts();
+    const state = await this.vaultState();
+    if (state.exists && state.balance > 0n) await this.drainVault(destination);
+    for (const chain of this.cfg.chains) {
+      if (await this.destinationStatus(destination, chain) === "mismatch") { this.log(`Chain ${chain}: the destination exists there with a different key; skipped.`); continue; }
+      await this.sweep(this.keys.intake, chain, destination, `Receiving address, chain ${chain}`);
+    }
+    for (const chain of this.cfg.chains) {
+      if (await this.destinationStatus(destination, chain) === "mismatch") continue;
+      await this.sweep(this.keys.fee, chain, destination, `Fee key, chain ${chain}`);
+    }
+    this.log("Done.");
+  }
+}
+
+const BIP39_ENGLISH = "abandon\nability\nable\nabout\nabove\nabsent\nabsorb\nabstract\nabsurd\nabuse\naccess\naccident\naccount\naccuse\nachieve\nacid\nacoustic\nacquire\nacross\nact\naction\nactor\nactress\nactual\nadapt\nadd\naddict\naddress\nadjust\nadmit\nadult\nadvance\nadvice\naerobic\naffair\nafford\nafraid\nagain\nage\nagent\nagree\nahead\naim\nair\nairport\naisle\nalarm\nalbum\nalcohol\nalert\nalien\nall\nalley\nallow\nalmost\nalone\nalpha\nalready\nalso\nalter\nalways\namateur\namazing\namong\namount\namused\nanalyst\nanchor\nancient\nanger\nangle\nangry\nanimal\nankle\nannounce\nannual\nanother\nanswer\nantenna\nantique\nanxiety\nany\napart\napology\nappear\napple\napprove\napril\narch\narctic\narea\narena\nargue\narm\narmed\narmor\narmy\naround\narrange\narrest\narrive\narrow\nart\nartefact\nartist\nartwork\nask\naspect\nassault\nasset\nassist\nassume\nasthma\nathlete\natom\nattack\nattend\nattitude\nattract\nauction\naudit\naugust\naunt\nauthor\nauto\nautumn\naverage\navocado\navoid\nawake\naware\naway\nawesome\nawful\nawkward\naxis\nbaby\nbachelor\nbacon\nbadge\nbag\nbalance\nbalcony\nball\nbamboo\nbanana\nbanner\nbar\nbarely\nbargain\nbarrel\nbase\nbasic\nbasket\nbattle\nbeach\nbean\nbeauty\nbecause\nbecome\nbeef\nbefore\nbegin\nbehave\nbehind\nbelieve\nbelow\nbelt\nbench\nbenefit\nbest\nbetray\nbetter\nbetween\nbeyond\nbicycle\nbid\nbike\nbind\nbiology\nbird\nbirth\nbitter\nblack\nblade\nblame\nblanket\nblast\nbleak\nbless\nblind\nblood\nblossom\nblouse\nblue\nblur\nblush\nboard\nboat\nbody\nboil\nbomb\nbone\nbonus\nbook\nboost\nborder\nboring\nborrow\nboss\nbottom\nbounce\nbox\nboy\nbracket\nbrain\nbrand\nbrass\nbrave\nbread\nbreeze\nbrick\nbridge\nbrief\nbright\nbring\nbrisk\nbroccoli\nbroken\nbronze\nbroom\nbrother\nbrown\nbrush\nbubble\nbuddy\nbudget\nbuffalo\nbuild\nbulb\nbulk\nbullet\nbundle\nbunker\nburden\nburger\nburst\nbus\nbusiness\nbusy\nbutter\nbuyer\nbuzz\ncabbage\ncabin\ncable\ncactus\ncage\ncake\ncall\ncalm\ncamera\ncamp\ncan\ncanal\ncancel\ncandy\ncannon\ncanoe\ncanvas\ncanyon\ncapable\ncapital\ncaptain\ncar\ncarbon\ncard\ncargo\ncarpet\ncarry\ncart\ncase\ncash\ncasino\ncastle\ncasual\ncat\ncatalog\ncatch\ncategory\ncattle\ncaught\ncause\ncaution\ncave\nceiling\ncelery\ncement\ncensus\ncentury\ncereal\ncertain\nchair\nchalk\nchampion\nchange\nchaos\nchapter\ncharge\nchase\nchat\ncheap\ncheck\ncheese\nchef\ncherry\nchest\nchicken\nchief\nchild\nchimney\nchoice\nchoose\nchronic\nchuckle\nchunk\nchurn\ncigar\ncinnamon\ncircle\ncitizen\ncity\ncivil\nclaim\nclap\nclarify\nclaw\nclay\nclean\nclerk\nclever\nclick\nclient\ncliff\nclimb\nclinic\nclip\nclock\nclog\nclose\ncloth\ncloud\nclown\nclub\nclump\ncluster\nclutch\ncoach\ncoast\ncoconut\ncode\ncoffee\ncoil\ncoin\ncollect\ncolor\ncolumn\ncombine\ncome\ncomfort\ncomic\ncommon\ncompany\nconcert\nconduct\nconfirm\ncongress\nconnect\nconsider\ncontrol\nconvince\ncook\ncool\ncopper\ncopy\ncoral\ncore\ncorn\ncorrect\ncost\ncotton\ncouch\ncountry\ncouple\ncourse\ncousin\ncover\ncoyote\ncrack\ncradle\ncraft\ncram\ncrane\ncrash\ncrater\ncrawl\ncrazy\ncream\ncredit\ncreek\ncrew\ncricket\ncrime\ncrisp\ncritic\ncrop\ncross\ncrouch\ncrowd\ncrucial\ncruel\ncruise\ncrumble\ncrunch\ncrush\ncry\ncrystal\ncube\nculture\ncup\ncupboard\ncurious\ncurrent\ncurtain\ncurve\ncushion\ncustom\ncute\ncycle\ndad\ndamage\ndamp\ndance\ndanger\ndaring\ndash\ndaughter\ndawn\nday\ndeal\ndebate\ndebris\ndecade\ndecember\ndecide\ndecline\ndecorate\ndecrease\ndeer\ndefense\ndefine\ndefy\ndegree\ndelay\ndeliver\ndemand\ndemise\ndenial\ndentist\ndeny\ndepart\ndepend\ndeposit\ndepth\ndeputy\nderive\ndescribe\ndesert\ndesign\ndesk\ndespair\ndestroy\ndetail\ndetect\ndevelop\ndevice\ndevote\ndiagram\ndial\ndiamond\ndiary\ndice\ndiesel\ndiet\ndiffer\ndigital\ndignity\ndilemma\ndinner\ndinosaur\ndirect\ndirt\ndisagree\ndiscover\ndisease\ndish\ndismiss\ndisorder\ndisplay\ndistance\ndivert\ndivide\ndivorce\ndizzy\ndoctor\ndocument\ndog\ndoll\ndolphin\ndomain\ndonate\ndonkey\ndonor\ndoor\ndose\ndouble\ndove\ndraft\ndragon\ndrama\ndrastic\ndraw\ndream\ndress\ndrift\ndrill\ndrink\ndrip\ndrive\ndrop\ndrum\ndry\nduck\ndumb\ndune\nduring\ndust\ndutch\nduty\ndwarf\ndynamic\neager\neagle\nearly\nearn\nearth\neasily\neast\neasy\necho\necology\neconomy\nedge\nedit\neducate\neffort\negg\neight\neither\nelbow\nelder\nelectric\nelegant\nelement\nelephant\nelevator\nelite\nelse\nembark\nembody\nembrace\nemerge\nemotion\nemploy\nempower\nempty\nenable\nenact\nend\nendless\nendorse\nenemy\nenergy\nenforce\nengage\nengine\nenhance\nenjoy\nenlist\nenough\nenrich\nenroll\nensure\nenter\nentire\nentry\nenvelope\nepisode\nequal\nequip\nera\nerase\nerode\nerosion\nerror\nerupt\nescape\nessay\nessence\nestate\neternal\nethics\nevidence\nevil\nevoke\nevolve\nexact\nexample\nexcess\nexchange\nexcite\nexclude\nexcuse\nexecute\nexercise\nexhaust\nexhibit\nexile\nexist\nexit\nexotic\nexpand\nexpect\nexpire\nexplain\nexpose\nexpress\nextend\nextra\neye\neyebrow\nfabric\nface\nfaculty\nfade\nfaint\nfaith\nfall\nfalse\nfame\nfamily\nfamous\nfan\nfancy\nfantasy\nfarm\nfashion\nfat\nfatal\nfather\nfatigue\nfault\nfavorite\nfeature\nfebruary\nfederal\nfee\nfeed\nfeel\nfemale\nfence\nfestival\nfetch\nfever\nfew\nfiber\nfiction\nfield\nfigure\nfile\nfilm\nfilter\nfinal\nfind\nfine\nfinger\nfinish\nfire\nfirm\nfirst\nfiscal\nfish\nfit\nfitness\nfix\nflag\nflame\nflash\nflat\nflavor\nflee\nflight\nflip\nfloat\nflock\nfloor\nflower\nfluid\nflush\nfly\nfoam\nfocus\nfog\nfoil\nfold\nfollow\nfood\nfoot\nforce\nforest\nforget\nfork\nfortune\nforum\nforward\nfossil\nfoster\nfound\nfox\nfragile\nframe\nfrequent\nfresh\nfriend\nfringe\nfrog\nfront\nfrost\nfrown\nfrozen\nfruit\nfuel\nfun\nfunny\nfurnace\nfury\nfuture\ngadget\ngain\ngalaxy\ngallery\ngame\ngap\ngarage\ngarbage\ngarden\ngarlic\ngarment\ngas\ngasp\ngate\ngather\ngauge\ngaze\ngeneral\ngenius\ngenre\ngentle\ngenuine\ngesture\nghost\ngiant\ngift\ngiggle\nginger\ngiraffe\ngirl\ngive\nglad\nglance\nglare\nglass\nglide\nglimpse\nglobe\ngloom\nglory\nglove\nglow\nglue\ngoat\ngoddess\ngold\ngood\ngoose\ngorilla\ngospel\ngossip\ngovern\ngown\ngrab\ngrace\ngrain\ngrant\ngrape\ngrass\ngravity\ngreat\ngreen\ngrid\ngrief\ngrit\ngrocery\ngroup\ngrow\ngrunt\nguard\nguess\nguide\nguilt\nguitar\ngun\ngym\nhabit\nhair\nhalf\nhammer\nhamster\nhand\nhappy\nharbor\nhard\nharsh\nharvest\nhat\nhave\nhawk\nhazard\nhead\nhealth\nheart\nheavy\nhedgehog\nheight\nhello\nhelmet\nhelp\nhen\nhero\nhidden\nhigh\nhill\nhint\nhip\nhire\nhistory\nhobby\nhockey\nhold\nhole\nholiday\nhollow\nhome\nhoney\nhood\nhope\nhorn\nhorror\nhorse\nhospital\nhost\nhotel\nhour\nhover\nhub\nhuge\nhuman\nhumble\nhumor\nhundred\nhungry\nhunt\nhurdle\nhurry\nhurt\nhusband\nhybrid\nice\nicon\nidea\nidentify\nidle\nignore\nill\nillegal\nillness\nimage\nimitate\nimmense\nimmune\nimpact\nimpose\nimprove\nimpulse\ninch\ninclude\nincome\nincrease\nindex\nindicate\nindoor\nindustry\ninfant\ninflict\ninform\ninhale\ninherit\ninitial\ninject\ninjury\ninmate\ninner\ninnocent\ninput\ninquiry\ninsane\ninsect\ninside\ninspire\ninstall\nintact\ninterest\ninto\ninvest\ninvite\ninvolve\niron\nisland\nisolate\nissue\nitem\nivory\njacket\njaguar\njar\njazz\njealous\njeans\njelly\njewel\njob\njoin\njoke\njourney\njoy\njudge\njuice\njump\njungle\njunior\njunk\njust\nkangaroo\nkeen\nkeep\nketchup\nkey\nkick\nkid\nkidney\nkind\nkingdom\nkiss\nkit\nkitchen\nkite\nkitten\nkiwi\nknee\nknife\nknock\nknow\nlab\nlabel\nlabor\nladder\nlady\nlake\nlamp\nlanguage\nlaptop\nlarge\nlater\nlatin\nlaugh\nlaundry\nlava\nlaw\nlawn\nlawsuit\nlayer\nlazy\nleader\nleaf\nlearn\nleave\nlecture\nleft\nleg\nlegal\nlegend\nleisure\nlemon\nlend\nlength\nlens\nleopard\nlesson\nletter\nlevel\nliar\nliberty\nlibrary\nlicense\nlife\nlift\nlight\nlike\nlimb\nlimit\nlink\nlion\nliquid\nlist\nlittle\nlive\nlizard\nload\nloan\nlobster\nlocal\nlock\nlogic\nlonely\nlong\nloop\nlottery\nloud\nlounge\nlove\nloyal\nlucky\nluggage\nlumber\nlunar\nlunch\nluxury\nlyrics\nmachine\nmad\nmagic\nmagnet\nmaid\nmail\nmain\nmajor\nmake\nmammal\nman\nmanage\nmandate\nmango\nmansion\nmanual\nmaple\nmarble\nmarch\nmargin\nmarine\nmarket\nmarriage\nmask\nmass\nmaster\nmatch\nmaterial\nmath\nmatrix\nmatter\nmaximum\nmaze\nmeadow\nmean\nmeasure\nmeat\nmechanic\nmedal\nmedia\nmelody\nmelt\nmember\nmemory\nmention\nmenu\nmercy\nmerge\nmerit\nmerry\nmesh\nmessage\nmetal\nmethod\nmiddle\nmidnight\nmilk\nmillion\nmimic\nmind\nminimum\nminor\nminute\nmiracle\nmirror\nmisery\nmiss\nmistake\nmix\nmixed\nmixture\nmobile\nmodel\nmodify\nmom\nmoment\nmonitor\nmonkey\nmonster\nmonth\nmoon\nmoral\nmore\nmorning\nmosquito\nmother\nmotion\nmotor\nmountain\nmouse\nmove\nmovie\nmuch\nmuffin\nmule\nmultiply\nmuscle\nmuseum\nmushroom\nmusic\nmust\nmutual\nmyself\nmystery\nmyth\nnaive\nname\nnapkin\nnarrow\nnasty\nnation\nnature\nnear\nneck\nneed\nnegative\nneglect\nneither\nnephew\nnerve\nnest\nnet\nnetwork\nneutral\nnever\nnews\nnext\nnice\nnight\nnoble\nnoise\nnominee\nnoodle\nnormal\nnorth\nnose\nnotable\nnote\nnothing\nnotice\nnovel\nnow\nnuclear\nnumber\nnurse\nnut\noak\nobey\nobject\noblige\nobscure\nobserve\nobtain\nobvious\noccur\nocean\noctober\nodor\noff\noffer\noffice\noften\noil\nokay\nold\nolive\nolympic\nomit\nonce\none\nonion\nonline\nonly\nopen\nopera\nopinion\noppose\noption\norange\norbit\norchard\norder\nordinary\norgan\norient\noriginal\norphan\nostrich\nother\noutdoor\nouter\noutput\noutside\noval\noven\nover\nown\nowner\noxygen\noyster\nozone\npact\npaddle\npage\npair\npalace\npalm\npanda\npanel\npanic\npanther\npaper\nparade\nparent\npark\nparrot\nparty\npass\npatch\npath\npatient\npatrol\npattern\npause\npave\npayment\npeace\npeanut\npear\npeasant\npelican\npen\npenalty\npencil\npeople\npepper\nperfect\npermit\nperson\npet\nphone\nphoto\nphrase\nphysical\npiano\npicnic\npicture\npiece\npig\npigeon\npill\npilot\npink\npioneer\npipe\npistol\npitch\npizza\nplace\nplanet\nplastic\nplate\nplay\nplease\npledge\npluck\nplug\nplunge\npoem\npoet\npoint\npolar\npole\npolice\npond\npony\npool\npopular\nportion\nposition\npossible\npost\npotato\npottery\npoverty\npowder\npower\npractice\npraise\npredict\nprefer\nprepare\npresent\npretty\nprevent\nprice\npride\nprimary\nprint\npriority\nprison\nprivate\nprize\nproblem\nprocess\nproduce\nprofit\nprogram\nproject\npromote\nproof\nproperty\nprosper\nprotect\nproud\nprovide\npublic\npudding\npull\npulp\npulse\npumpkin\npunch\npupil\npuppy\npurchase\npurity\npurpose\npurse\npush\nput\npuzzle\npyramid\nquality\nquantum\nquarter\nquestion\nquick\nquit\nquiz\nquote\nrabbit\nraccoon\nrace\nrack\nradar\nradio\nrail\nrain\nraise\nrally\nramp\nranch\nrandom\nrange\nrapid\nrare\nrate\nrather\nraven\nraw\nrazor\nready\nreal\nreason\nrebel\nrebuild\nrecall\nreceive\nrecipe\nrecord\nrecycle\nreduce\nreflect\nreform\nrefuse\nregion\nregret\nregular\nreject\nrelax\nrelease\nrelief\nrely\nremain\nremember\nremind\nremove\nrender\nrenew\nrent\nreopen\nrepair\nrepeat\nreplace\nreport\nrequire\nrescue\nresemble\nresist\nresource\nresponse\nresult\nretire\nretreat\nreturn\nreunion\nreveal\nreview\nreward\nrhythm\nrib\nribbon\nrice\nrich\nride\nridge\nrifle\nright\nrigid\nring\nriot\nripple\nrisk\nritual\nrival\nriver\nroad\nroast\nrobot\nrobust\nrocket\nromance\nroof\nrookie\nroom\nrose\nrotate\nrough\nround\nroute\nroyal\nrubber\nrude\nrug\nrule\nrun\nrunway\nrural\nsad\nsaddle\nsadness\nsafe\nsail\nsalad\nsalmon\nsalon\nsalt\nsalute\nsame\nsample\nsand\nsatisfy\nsatoshi\nsauce\nsausage\nsave\nsay\nscale\nscan\nscare\nscatter\nscene\nscheme\nschool\nscience\nscissors\nscorpion\nscout\nscrap\nscreen\nscript\nscrub\nsea\nsearch\nseason\nseat\nsecond\nsecret\nsection\nsecurity\nseed\nseek\nsegment\nselect\nsell\nseminar\nsenior\nsense\nsentence\nseries\nservice\nsession\nsettle\nsetup\nseven\nshadow\nshaft\nshallow\nshare\nshed\nshell\nsheriff\nshield\nshift\nshine\nship\nshiver\nshock\nshoe\nshoot\nshop\nshort\nshoulder\nshove\nshrimp\nshrug\nshuffle\nshy\nsibling\nsick\nside\nsiege\nsight\nsign\nsilent\nsilk\nsilly\nsilver\nsimilar\nsimple\nsince\nsing\nsiren\nsister\nsituate\nsix\nsize\nskate\nsketch\nski\nskill\nskin\nskirt\nskull\nslab\nslam\nsleep\nslender\nslice\nslide\nslight\nslim\nslogan\nslot\nslow\nslush\nsmall\nsmart\nsmile\nsmoke\nsmooth\nsnack\nsnake\nsnap\nsniff\nsnow\nsoap\nsoccer\nsocial\nsock\nsoda\nsoft\nsolar\nsoldier\nsolid\nsolution\nsolve\nsomeone\nsong\nsoon\nsorry\nsort\nsoul\nsound\nsoup\nsource\nsouth\nspace\nspare\nspatial\nspawn\nspeak\nspecial\nspeed\nspell\nspend\nsphere\nspice\nspider\nspike\nspin\nspirit\nsplit\nspoil\nsponsor\nspoon\nsport\nspot\nspray\nspread\nspring\nspy\nsquare\nsqueeze\nsquirrel\nstable\nstadium\nstaff\nstage\nstairs\nstamp\nstand\nstart\nstate\nstay\nsteak\nsteel\nstem\nstep\nstereo\nstick\nstill\nsting\nstock\nstomach\nstone\nstool\nstory\nstove\nstrategy\nstreet\nstrike\nstrong\nstruggle\nstudent\nstuff\nstumble\nstyle\nsubject\nsubmit\nsubway\nsuccess\nsuch\nsudden\nsuffer\nsugar\nsuggest\nsuit\nsummer\nsun\nsunny\nsunset\nsuper\nsupply\nsupreme\nsure\nsurface\nsurge\nsurprise\nsurround\nsurvey\nsuspect\nsustain\nswallow\nswamp\nswap\nswarm\nswear\nsweet\nswift\nswim\nswing\nswitch\nsword\nsymbol\nsymptom\nsyrup\nsystem\ntable\ntackle\ntag\ntail\ntalent\ntalk\ntank\ntape\ntarget\ntask\ntaste\ntattoo\ntaxi\nteach\nteam\ntell\nten\ntenant\ntennis\ntent\nterm\ntest\ntext\nthank\nthat\ntheme\nthen\ntheory\nthere\nthey\nthing\nthis\nthought\nthree\nthrive\nthrow\nthumb\nthunder\nticket\ntide\ntiger\ntilt\ntimber\ntime\ntiny\ntip\ntired\ntissue\ntitle\ntoast\ntobacco\ntoday\ntoddler\ntoe\ntogether\ntoilet\ntoken\ntomato\ntomorrow\ntone\ntongue\ntonight\ntool\ntooth\ntop\ntopic\ntopple\ntorch\ntornado\ntortoise\ntoss\ntotal\ntourist\ntoward\ntower\ntown\ntoy\ntrack\ntrade\ntraffic\ntragic\ntrain\ntransfer\ntrap\ntrash\ntravel\ntray\ntreat\ntree\ntrend\ntrial\ntribe\ntrick\ntrigger\ntrim\ntrip\ntrophy\ntrouble\ntruck\ntrue\ntruly\ntrumpet\ntrust\ntruth\ntry\ntube\ntuition\ntumble\ntuna\ntunnel\nturkey\nturn\nturtle\ntwelve\ntwenty\ntwice\ntwin\ntwist\ntwo\ntype\ntypical\nugly\numbrella\nunable\nunaware\nuncle\nuncover\nunder\nundo\nunfair\nunfold\nunhappy\nuniform\nunique\nunit\nuniverse\nunknown\nunlock\nuntil\nunusual\nunveil\nupdate\nupgrade\nuphold\nupon\nupper\nupset\nurban\nurge\nusage\nuse\nused\nuseful\nuseless\nusual\nutility\nvacant\nvacuum\nvague\nvalid\nvalley\nvalve\nvan\nvanish\nvapor\nvarious\nvast\nvault\nvehicle\nvelvet\nvendor\nventure\nvenue\nverb\nverify\nversion\nvery\nvessel\nveteran\nviable\nvibrant\nvicious\nvictory\nvideo\nview\nvillage\nvintage\nviolin\nvirtual\nvirus\nvisa\nvisit\nvisual\nvital\nvivid\nvocal\nvoice\nvoid\nvolcano\nvolume\nvote\nvoyage\nwage\nwagon\nwait\nwalk\nwall\nwalnut\nwant\nwarfare\nwarm\nwarrior\nwash\nwasp\nwaste\nwater\nwave\nway\nwealth\nweapon\nwear\nweasel\nweather\nweb\nwedding\nweekend\nweird\nwelcome\nwest\nwet\nwhale\nwhat\nwheat\nwheel\nwhen\nwhere\nwhip\nwhisper\nwide\nwidth\nwife\nwild\nwill\nwin\nwindow\nwine\nwing\nwink\nwinner\nwinter\nwire\nwisdom\nwise\nwish\nwitness\nwolf\nwoman\nwonder\nwood\nwool\nword\nwork\nworld\nworry\nworth\nwrap\nwreck\nwrestle\nwrist\nwrite\nwrong\nyard\nyear\nyellow\nyou\nyoung\nyouth\nzebra\nzero\nzone\nzoo\n";
+const VERSION_TEXT = "version 1.0.0";
+// The page. Plain DOM, no framework. Words are held only in this page's memory.
+
+const $ = (id) => document.getElementById(id);
+const short = (a) => (a.length > 20 ? `${a.slice(0, 10)}…${a.slice(-6)}` : a);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+let WORDS = null, keys = null, rec = null, scanResult = null, destOk = null, running = false;
+
+function log(text) {
+  const el = $("log");
+  el.textContent += `${new Date().toLocaleTimeString()}  ${text}\n`;
+  el.scrollTop = el.scrollHeight;
+}
+
+function nodesFromBox() {
+  return $("nodes").value.split(/\s+/).filter(Boolean).map((u) => node(u, CONFIG));
+}
+
+async function words() {
+  if (!WORDS) WORDS = await kqv.loadWordlist(BIP39_ENGLISH);
+  return WORDS;
+}
+
+function balanceRows(small) {
+  const rows = small.filter((s) => (s.fee ?? 0n) > 0n || (s.intake ?? 0n) > 0n);
+  if (!rows.length) return "<p class='dim'>The receiving address and the fee key hold nothing on any chain.</p>";
+  return "<table><tr><th>Chain</th><th>Receiving address</th><th>Fee key</th></tr>" +
+    rows.map((s) => `<tr><td>${esc(s.chain)}</td><td>${s.intake ? esc(kda(s.intake)) : "–"}</td><td>${s.fee ? esc(kda(s.fee)) : "–"}</td></tr>`).join("") + "</table>";
+}
+
+function showSummary(s) {
+  const v = s.vault;
+  let html = "<table>";
+  html += `<tr><td>Vault address</td><td class="mono">${esc(keys.vaultAccount)}</td></tr>`;
+  if (!v.exists) html += `<tr><td>Vault</td><td class="bad">No vault was opened with these words on chain ${esc(CONFIG.chain)}.</td></tr>`;
+  else {
+    html += `<tr><td>Vault balance</td><td><strong>${esc(kda(v.balance))} KDA</strong> (chain ${esc(CONFIG.chain)})</td></tr>`;
+    html += `<tr><td>Key number</td><td>${v.counter}</td></tr>`;
+    const reg = s.registration;
+    html += `<tr><td>Registered</td><td>${reg.present && reg.final ? `<span class="ok">yes (${esc(reg.record.kind)})</span>` : reg.present ? "<span class='wait'>not final yet</span>" : "<span class='bad'>no – this tool cannot sign for this vault</span>"}</td></tr>`;
+    const res = s.reservation;
+    if (res.present) html += `<tr><td>Reserved payment</td><td class="wait">${res.final ? `Key ${v.counter} is reserved for ${esc(res.record.amount)} KDA to <span class="mono">${esc(res.record.recipient)}</span>. It will be completed first, exactly as reserved.` : "A reservation for the current key is not final yet."}</td></tr>`;
+  }
+  html += `<tr><td>Receiving address</td><td class="mono">${esc(keys.intake.account)}</td></tr>`;
+  html += `<tr><td>Fee key</td><td class="mono">${esc(keys.fee.account)}</td></tr>`;
+  html += "</table><h2 style='margin-top:14px'>Small balances</h2>" + balanceRows(s.small);
+  html += `<p class="dim" style="margin-top:10px">Checked on ${s.heights.length} nodes; locked vault contracts confirmed.</p>`;
+  $("summary").innerHTML = html;
+}
+
+function showPlan() {
+  const v = scanResult.vault, dest = $("dest").value.trim();
+  const items = [];
+  if (v.exists && v.balance > 0n) {
+    const res = scanResult.reservation;
+    if (res.present && res.final && res.record.recipient !== dest)
+      items.push(`Complete the payment already reserved: ${esc(res.record.amount)} KDA to <span class="mono">${esc(short(res.record.recipient))}</span>.`);
+    items.push(`Move the vault's KDA (${esc(kda(v.balance))} KDA) to <span class="mono">${esc(short(dest))}</span>. The fee key pays about 0.015 KDA in network fees.`);
+  }
+  const small = scanResult.small.filter((s) => (s.intake ?? 0n) > 0n || (s.fee ?? 0n) > 0n);
+  if (small.length) items.push(`Move what the receiving address and the fee key hold (${small.length} chain${small.length > 1 ? "s" : ""}), less a small network fee on each.`);
+  if (!items.length) items.push("There is nothing to move.");
+  $("plan").innerHTML = "<ol>" + items.map((i) => `<li>${i}</li>`).join("") + "</ol>" +
+    "<p class='dim'>The fee key needs about 0.025 KDA on chain " + esc(CONFIG.chain) + " for the vault payment. If it has less, the tool tops it up from the receiving address, or tells you what to send.</p>";
+}
+
+async function find() {
+  if (running) return;
+  $("findStatus").textContent = "Reading…"; $("find").disabled = true;
+  try {
+    if (!globalThis.crypto?.subtle) throw new Error("This browser blocks the cryptography this page needs. Open the file directly in Chrome, Edge, Firefox or Safari.");
+    keys = await deriveKeys(await words(), $("phrase").value, CONFIG);
+    const nodes = nodesFromBox();
+    if (nodes.length < 2) log("Warning: only one node is listed. Two or more are safer.");
+    rec = new Recovery(keys, nodes, CONFIG, log);
+    scanResult = await rec.scan();
+    showSummary(scanResult);
+    $("found").classList.remove("hidden"); $("step2").classList.remove("hidden");
+    $("findStatus").textContent = "";
+  } catch (e) {
+    $("findStatus").innerHTML = `<span class="bad">${esc(e.message || e)}</span>`;
+  } finally { $("find").disabled = false; }
+}
+
+async function checkDest() {
+  const dest = $("dest").value.trim();
+  destOk = null; $("go").disabled = true; $("step3").classList.add("hidden");
+  try {
+    if (dest === keys.fee.account || dest === keys.intake.account) throw new Error("That is one of this phrase's own Kuantum keys. Choose an address from another wallet.");
+    const status = await rec.destinationStatus(dest);
+    if (status === "mismatch") throw new Error("That address exists with a different key on chain " + CONFIG.chain + ". KDA sent there would fail.");
+    $("destStatus").innerHTML = status === "match" ? "<span class='ok'>Address found on chain " + esc(CONFIG.chain) + ".</span>" : "<span class='wait'>New address: it will be created on the first payment. Make sure you hold its key.</span>";
+    destOk = dest; showPlan(); $("step3").classList.remove("hidden");
+    $("go").disabled = !$("confirm").checked;
+  } catch (e) { $("destStatus").innerHTML = `<span class="bad">${esc(e.message || e)}</span>`; }
+}
+
+async function go() {
+  if (running || !destOk || destOk !== $("dest").value.trim()) return;
+  running = true; $("go").disabled = true; $("find").disabled = true; $("checkDest").disabled = true;
+  $("progress").classList.remove("hidden");
+  try {
+    await rec.recoverAll(destOk);
+    scanResult = await rec.scan(); showSummary(scanResult);
+  } catch (e) {
+    log(`Stopped: ${e.message || e}`);
+  } finally {
+    running = false; $("find").disabled = false; $("checkDest").disabled = false;
+    $("go").disabled = !$("confirm").checked;
+  }
+}
+
+$("nodes").value = CONFIG.nodes.join("\n");
+$("contracts").textContent = `${CONFIG.vaultModule} ${CONFIG.vaultHash} · ${CONFIG.reservations} ${CONFIG.reservationsHash} · network ${CONFIG.network}, chain ${CONFIG.chain}`;
+$("version").textContent = VERSION_TEXT;
+$("find").onclick = find;
+$("checkDest").onclick = checkDest;
+$("dest").oninput = () => { destOk = null; $("go").disabled = true; $("step3").classList.add("hidden"); $("destStatus").textContent = ""; };
+$("confirm").onchange = () => { $("go").disabled = !($("confirm").checked && destOk); };
+$("go").onclick = go;
+window.addEventListener("beforeunload", (e) => { if (running) { e.preventDefault(); e.returnValue = ""; } });
+
+})();
+</script>
+</body>
+</html>

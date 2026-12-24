@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src CONNECT_SRC; img-src data:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Kuantum Recovery</title>
+<style>
+  :root { --bg:#0b0f14; --card:#121821; --line:#243040; --text:#e8eef5; --dim:#9aa8b8; --accent:#5ad1a4; --warn:#f2b84b; --bad:#ff6b6b; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  main { max-width:760px; margin:0 auto; padding:28px 18px 60px; }
+  h1 { font-size:28px; margin:0 0 6px; }
+  h2 { font-size:19px; margin:0 0 10px; }
+  p { margin:0 0 10px; }
+  .dim { color:var(--dim); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:18px; margin:16px 0; }
+  .warn { border-color:#5a4520; }
+  .warn strong { color:var(--warn); }
+  textarea, input[type=text] { width:100%; background:#0b1118; color:var(--text); border:1px solid var(--line); border-radius:10px; padding:12px; font:15px/1.4 ui-monospace,Menlo,Consolas,monospace; }
+  textarea { min-height:96px; resize:vertical; }
+  button { background:var(--accent); color:#06231a; border:0; border-radius:10px; padding:12px 18px; font-weight:650; font-size:15px; cursor:pointer; margin-top:10px; }
+  button.secondary { background:transparent; color:var(--text); border:1px solid var(--line); }
+  button:disabled { opacity:.45; cursor:default; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  .mono { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:13px; word-break:break-all; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  td, th { text-align:left; padding:6px 4px; border-bottom:1px solid var(--line); vertical-align:top; }
+  .ok { color:var(--accent); } .bad { color:var(--bad); } .wait { color:var(--warn); }
+  #log { background:#070a0e; border:1px solid var(--line); border-radius:10px; padding:12px; min-height:60px; max-height:360px; overflow:auto; font:13px/1.5 ui-monospace,Menlo,Consolas,monospace; white-space:pre-wrap; }
+  .hidden { display:none; }
+  label.check { display:flex; gap:10px; align-items:flex-start; margin-top:12px; }
+  details summary { cursor:pointer; color:var(--dim); }
+  footer { color:var(--dim); font-size:13px; margin-top:30px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Kuantum Recovery</h1>
+  <p class="dim">Move the KDA in your Kuantum vault to an ordinary Kadena address, using your 24 recovery words alone. This page works without Kadena Nexus: it runs on your computer and talks directly to public Kadena nodes.</p>
+
+  <div class="card warn">
+    <p><strong>Keep your words safe.</strong> Use only a copy of this file you downloaded yourself from the official link, and check its fingerprint. Never type your 24 words into a page someone sent you. Your words never leave this page: they are not sent to any server.</p>
+  </div>
+
+  <section class="card" id="step1">
+    <h2>1. Your 24 recovery words</h2>
+    <textarea id="phrase" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="word1 word2 word3 …"></textarea>
+    <div class="row"><button id="find">Find my vault</button><span id="findStatus" class="dim"></span></div>
+  </section>
+
+  <section class="card hidden" id="found">
+    <h2>What these words hold</h2>
+    <div id="summary"></div>
+  </section>
+
+  <section class="card hidden" id="step2">
+    <h2>2. Where should the KDA go?</h2>
+    <p class="dim">Paste a k: address from another wallet you control, such as eckoWALLET, Linx or Chainweaver. KDA on chain 1 arrives on chain 1; small amounts found on other chains arrive on the same chain they are on.</p>
+    <input type="text" id="dest" autocomplete="off" spellcheck="false" placeholder="k:…">
+    <div class="row"><button id="checkDest" class="secondary">Check address</button><span id="destStatus" class="dim"></span></div>
+  </section>
+
+  <section class="card hidden" id="step3">
+    <h2>3. Move everything</h2>
+    <div id="plan"></div>
+    <label class="check"><input type="checkbox" id="confirm"> <span>I checked the address above, character by character. KDA sent to a wrong address cannot be brought back.</span></label>
+    <button id="go" disabled>Move everything</button>
+  </section>
+
+  <section class="card hidden" id="progress">
+    <h2>Progress</h2>
+    <p class="dim">Keep this page open until it says Done. A vault payment waits about 10 minutes for its reservation to become final. If it stops, run it again: it continues from what the chain shows.</p>
+    <div id="log"></div>
+  </section>
+
+  <details class="card">
+    <summary>Advanced: nodes and contracts</summary>
+    <p class="dim" style="margin-top:10px">Every vault payment is signed only after its reservation is final on every node listed here. One address per line.</p>
+    <textarea id="nodes" spellcheck="false"></textarea>
+    <p class="dim mono" id="contracts"></p>
+  </details>
+
+  <footer>Kuantum Recovery · open source · Kadena Nexus · <span id="version"></span></footer>
+</main>
+<script>
+/*BUNDLE*/
+</script>
+</body>
+</html>
