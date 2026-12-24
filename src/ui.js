@@ -4,6 +4,7 @@ const $ = (id) => document.getElementById(id);
 const short = (a) => (a.length > 20 ? `${a.slice(0, 10)}…${a.slice(-6)}` : a);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 let WORDS = null, keys = null, rec = null, scanResult = null, destOk = null, running = false, planBlocked = false;
+let planRevision = 0;
 
 function log(text) {
   const el = $("log");
@@ -47,6 +48,17 @@ function showSummary(s) {
   $("summary").innerHTML = html;
 }
 
+// A destination check and both confirmations belong to one scan and address.
+function invalidatePlan() {
+  planRevision++;
+  destOk = null;
+  planBlocked = true;
+  $("confirm").checked = $("ack").checked = false;
+  $("go").disabled = true;
+  $("step3").classList.add("hidden");
+  $("plan").textContent = $("destStatus").textContent = "";
+}
+
 function showPlan() {
   const dest = $("dest").value.trim();
   const plan = vaultPlan(scanResult, dest);
@@ -75,14 +87,18 @@ function showPlan() {
     (plan.total > 0n && !plan.pending ? "<p class='dim'>Network fees for the vault (about 0.015 KDA) are paid by the fee key on chain " + esc(CONFIG.chain) +
       ". It must hold at least 0.0225 KDA there; about 0.05 KDA is a comfortable amount. If it holds less, the tool tops it up from the receiving address, or tells you what to send.</p>" : "");
   $("ackRow").classList.toggle("hidden", !needsAck);
-  $("ack").checked = false;
+  $("confirm").checked = $("ack").checked = false;
   planBlocked = blocked;
   updateGo();
 }
 
-function updateGo() {
+function canMove() {
   const ackOk = $("ackRow").classList.contains("hidden") || $("ack").checked;
-  $("go").disabled = running || planBlocked || !destOk || !$("confirm").checked || !ackOk;
+  return !running && !planBlocked && !!destOk && destOk === $("dest").value.trim() && $("confirm").checked && ackOk;
+}
+
+function updateGo() {
+  $("go").disabled = !canMove();
 }
 
 function showResult(r) {
@@ -97,8 +113,16 @@ function showResult(r) {
     r.skipped.map((k) => `<p class="bad">Chain ${esc(k.chain)} skipped: ${esc(k.reason)}.</p>`).join("");
 }
 
+function invalidateScan() {
+  invalidatePlan();
+  scanResult = null;
+  $("found").classList.add("hidden"); $("step2").classList.add("hidden");
+}
+
 async function find() {
-  if (running) return;
+  if (running || $("find").disabled) return;
+  invalidateScan();
+  $("result").classList.add("hidden");
   $("findStatus").textContent = "Reading…"; $("find").disabled = true;
   try {
     if (!globalThis.crypto?.subtle) throw new Error("This browser blocks the cryptography this page needs. Open the file directly in Chrome, Edge, Firefox or Safari.");
@@ -116,28 +140,34 @@ async function find() {
 }
 
 async function checkDest() {
+  if (running || !scanResult) return;
+  invalidatePlan();
+  const revision = planRevision;
   const dest = $("dest").value.trim();
-  destOk = null; $("go").disabled = true; $("step3").classList.add("hidden");
   try {
     if (dest === keys.fee.account || dest === keys.intake.account) throw new Error("That is one of this phrase's own Kuantum keys. Choose an address from another wallet.");
     const status = await rec.destinationStatus(dest);
+    if (revision !== planRevision) return;
     if (status === "mismatch") throw new Error("That address exists with a different key on chain " + CONFIG.chain + ". KDA sent there would fail.");
     $("destStatus").innerHTML = status === "match" ? "<span class='ok'>Address found on chain " + esc(CONFIG.chain) + ".</span>" : "<span class='wait'>New address: it will be created on the first payment. Make sure you hold its key.</span>";
     destOk = dest; showPlan(); $("step3").classList.remove("hidden");
-  } catch (e) { $("destStatus").innerHTML = `<span class="bad">${esc(e.message || e)}</span>`; }
+  } catch (e) {
+    if (revision === planRevision) $("destStatus").innerHTML = `<span class="bad">${esc(e.message || e)}</span>`;
+  }
 }
 
 async function go() {
-  if (running || !destOk || destOk !== $("dest").value.trim()) return;
-  running = true; updateGo(); $("find").disabled = true; $("checkDest").disabled = true;
+  if (!canMove()) return;
+  running = true; updateGo(); $("find").disabled = $("checkDest").disabled = $("dest").disabled = true;
   $("progress").classList.remove("hidden"); $("result").classList.add("hidden");
   try {
     showResult(await rec.recoverAll(destOk));
     scanResult = await rec.scan(); showSummary(scanResult); showPlan();
   } catch (e) {
-    log(`Stopped: ${e.message || e}`);
+    invalidateScan();
+    log(`Stopped: ${e.message || e} Press Find my vault again before retrying.`);
   } finally {
-    running = false; $("find").disabled = false; $("checkDest").disabled = false;
+    running = false; $("find").disabled = $("checkDest").disabled = $("dest").disabled = false;
     updateGo();
   }
 }
@@ -147,7 +177,7 @@ $("contracts").textContent = `${CONFIG.vaultModule} ${CONFIG.vaultHash} · ${CON
 $("version").textContent = VERSION_TEXT;
 $("find").onclick = find;
 $("checkDest").onclick = checkDest;
-$("dest").oninput = () => { destOk = null; $("go").disabled = true; $("step3").classList.add("hidden"); $("destStatus").textContent = ""; };
+$("dest").oninput = invalidatePlan;
 $("confirm").onchange = updateGo;
 $("ack").onchange = updateGo;
 $("go").onclick = go;

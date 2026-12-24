@@ -20,7 +20,7 @@ Kuantum protects KDA with one-time post-quantum signatures. Ordinary wallets suc
    - macOS / Linux: `shasum -a 256 kuantum-recovery.html`
 3. **Open the file** in Chrome, Edge, Firefox or Safari (double-click it). It runs on your computer and talks directly to public Kadena nodes. Nothing is installed.
 4. **Type your 24 words** and press *Find my vault*. You see the vault's balance and anything on your receiving address or fee key.
-5. **Paste a `k:` address** from another wallet you control, press *Check address*, confirm, then *Move everything*.
+5. **Paste a `k:` address** from another wallet you control, press *Check address*, confirm, then *Move everything*. If you scan again or edit the destination, press *Check address* again and confirm the new plan.
 6. **Keep the page open until it says Done.** A vault payment waits about 10 minutes for its reservation to become final on every node. If it stops, run it again: it continues from what the chain shows.
 
 What it does, in order:
@@ -43,7 +43,7 @@ At the end you get a summary: everything moved, or exactly what is still on chai
 
 ```
 python3 tools/build.py                 # rebuilds kuantum-recovery.html from src/ and updates SHA256SUMS
-node --test tests/*.test.mjs           # keys, addresses and signatures match the Kuantum wallet (tests/vectors.json)
+node --test tests/*.test.mjs           # wallet vectors, reservation checks and confirmation controls
 QUANTUM_VAULT_REPO=/path/to/quantum-vault PATH=/path/to/pact:$PATH python3 tests/e2e_standin.py
 ```
 
@@ -58,7 +58,7 @@ So it tests the flow and the contracts' rules, not real finality or independent 
 
 ## Status
 
-Version 1.0.1. Tested against the real contracts on a stand-in node and checked against a real mainnet node. Unaudited: no independent security audit yet.
+Version 1.0.2 resets confirmations when you rescan or change the destination. The stand-in and mainnet checks described above were reported for version 1.0.1. Version 1.0.2 remains unaudited.
 
 ## License
 
