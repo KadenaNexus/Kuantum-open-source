@@ -74,15 +74,24 @@ Before key `n` signs anything:
 
 ## 6. Transactions
 
-All transactions use network `mainnet01`, gas price `0.000001` KDA, TTL 900 seconds. The fee key is the gas payer (`meta.sender`) and signs with Ed25519 over the Blake2b-256 hash of the exact `cmd` text.
+All transactions use network `mainnet01`, gas price `0.000001` KDA and a TTL of 900 seconds. The gas payer (`meta.sender`) is the one signer. It signs with Ed25519 over the Blake2b-256 hash of the exact `cmd` text, and its capability list always starts with `coin.GAS`.
 
-| Step | Code | Fee key capabilities | Gas limit |
-|---|---|---|---|
-| Reserve | `(free.kuantum-reservations.reserve …)` | `coin.GAS`, `free.kuantum-reservations.RESERVE` | 2,500 |
-| Pay from the vault | `(free.quantum-vault-v2.withdraw vault-id recipient recipient-guard amount next-fingerprint signature)` | `coin.GAS` only | 20,000 |
-| Move an ordinary key's KDA | `(coin.transfer-create sender receiver guard amount)` | `coin.GAS`, `coin.TRANSFER` | measured |
+| Step | Code | Gas payer and signer | Other capabilities | Gas limit |
+|---|---|---|---|---|
+| Reserve | `(free.kuantum-reservations.reserve owner vault-id n recipient amount next-fingerprint)` | fee key | `free.kuantum-reservations.RESERVE owner vault-id {int: n} digest` | 2,500 |
+| Pay from the vault | `(free.quantum-vault-v2.withdraw vault-id recipient recipient-guard amount next-fingerprint signature)` | fee key | none (the contract installs its own transfer) | 20,000 |
+| Move the receiving address's KDA | `(coin.transfer-create sender receiver guard amount)` | receiving address | `coin.TRANSFER sender receiver amount` | measured |
+| Move the fee key's KDA | same | fee key | same | measured |
+| Top up the fee key from the receiving address | same, receiver = fee key | receiving address | same | 5,000 |
 
-Integer capability arguments are written `{"int": n}`. `recipient-guard` is `{"keys": [<hex>], "pred": "keys-all"}` for a `k:` recipient.
+Integer capability arguments are written `{"int": n}`. `recipient-guard` and `guard` are `{"keys": [<hex>], "pred": "keys-all"}` for a `k:` account.
+
+Rules for moving an ordinary key's KDA (the last three rows):
+
+- Amounts are whole millionths of a KDA (6 decimals), rounded down.
+- "Measured" gas: a trial with gas limit 5,000 (`/local` with preflight and signature verification), then `gas limit = min(5000, ceil(gas used × 1.25) + 100)`.
+- The amount sent is `balance − gas limit × gas price`, rounded down to 6 decimals. The unused part of the fee stays with the sender as dust. Balances that would leave nothing after the fee are not moved.
+- The fee key must hold at least `(2,500 + 20,000) × 0.000001 = 0.0225` KDA on chain 1 before a reservation is sent. The top-up moves `need − balance + 0.005` KDA, rounded up to 6 decimals.
 
 ## 7. Locked contracts this applies to
 

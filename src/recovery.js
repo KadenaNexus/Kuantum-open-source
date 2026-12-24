@@ -29,6 +29,7 @@ export const RESERVE_GAS = 2500;      // a reservation uses about 400
 export const WITHDRAW_GAS = 20000;    // a vault payment uses about 10,000 to 13,000
 export const UNIT = 10n ** 12n;       // 1 KDA in the smallest unit the coin contract keeps (12 decimals)
 const SWEEP_STEP = 10n ** 6n;         // plain transfers move whole millionths of a KDA (6 decimals)
+export const DUST = 10n ** 9n;        // 0.001 KDA: below this, a balance costs more to move than it is worth
 const HASH_RE = /^[A-Za-z0-9_-]{43}$/;
 const K_RE = /^k:[0-9a-f]{64}$/;
 
@@ -140,6 +141,26 @@ export async function buildCommand(cfg, chain, code, data, signer = null, gasLim
 }
 
 const errorText = (e) => (e && typeof e === "object" && typeof e.message === "string" ? e.message : typeof e === "string" ? e : "refused").slice(0, 300);
+
+// ------------------------------------------------------------------ what the user is asked to confirm
+
+/**
+ * Where the vault's KDA will go, from a scan: a payment already reserved for the current key is completed first,
+ * exactly as reserved; whatever remains then goes to DESTINATION.
+ * Returns { pending } when a reservation exists but is not final yet (the split cannot be known), else
+ * { reserved: {recipient, units} | null, toDestination: units, total: units }.
+ */
+export function vaultPlan(scan, destination) {
+  const v = scan.vault;
+  if (!v.exists || v.balance === 0n) return { reserved: null, toDestination: 0n, total: 0n };
+  const res = scan.reservation;
+  if (res.present && !res.final) return { pending: true, total: v.balance };
+  if (!res.present) return { reserved: null, toDestination: v.balance, total: v.balance };
+  const units = toUnits(res.record.amount);
+  if (res.record.recipient === destination) return { reserved: null, toDestination: v.balance, total: v.balance };
+  const rest = v.balance > units ? v.balance - units : 0n;
+  return { reserved: { recipient: res.record.recipient, units }, toDestination: rest, total: v.balance };
+}
 
 // ------------------------------------------------------------------ recovery
 
@@ -442,7 +463,10 @@ export class Recovery {
     throw new Error("The vault still holds KDA after several rounds. Run the tool again.");
   }
 
-  /** Everything: the vault first (the fee key pays its fees), then the receiving address, then the fee key itself. */
+  /**
+   * Everything: the vault first (the fee key pays its fees), then the receiving address, then the fee key itself.
+   * Returns a reconciliation: what moved, what is left on chain and why, and whether recovery is complete.
+   */
   async recoverAll(destination) {
     if (!K_RE.test(destination)) throw new Error("The destination must be a k: address.");
     if (destination === this.keys.fee.account || destination === this.keys.intake.account)
@@ -450,16 +474,35 @@ export class Recovery {
     if (await this.destinationStatus(destination) === "mismatch")
       throw new Error("That address exists with a different key, so KDA sent there would fail. Check the address.");
     await this.checkContracts();
+    const skipped = [];
     const state = await this.vaultState();
     if (state.exists && state.balance > 0n) await this.drainVault(destination);
+    const usable = [];
     for (const chain of this.cfg.chains) {
-      if (await this.destinationStatus(destination, chain) === "mismatch") { this.log(`Chain ${chain}: the destination exists there with a different key; skipped.`); continue; }
-      await this.sweep(this.keys.intake, chain, destination, `Receiving address, chain ${chain}`);
+      if (await this.destinationStatus(destination, chain) === "mismatch") {
+        skipped.push({ chain, reason: "the destination exists on this chain with a different key" });
+        this.log(`Chain ${chain}: the destination exists there with a different key; nothing moved on this chain.`);
+      } else usable.push(chain);
     }
-    for (const chain of this.cfg.chains) {
-      if (await this.destinationStatus(destination, chain) === "mismatch") continue;
-      await this.sweep(this.keys.fee, chain, destination, `Fee key, chain ${chain}`);
+    for (const chain of usable) await this.sweep(this.keys.intake, chain, destination, `Receiving address, chain ${chain}`);
+    for (const chain of usable) await this.sweep(this.keys.fee, chain, destination, `Fee key, chain ${chain}`);
+    return this.reconcile(skipped);
+  }
+
+  /** What is still on chain after a run, read fresh. Amounts at or below DUST cost more to move than they are worth. */
+  async reconcile(skipped = []) {
+    const vault = await this.vaultState();
+    const left = [];
+    if (vault.exists && vault.balance > 0n) left.push({ where: "Vault", chain: this.cfg.chain, units: vault.balance });
+    for (const s of await this.smallBalances()) {
+      if (s.intake) left.push({ where: "Receiving address", chain: s.chain, units: s.intake });
+      if (s.fee) left.push({ where: "Fee key", chain: s.chain, units: s.fee });
     }
-    this.log("Done.");
+    const real = left.filter((l) => l.where === "Vault" || l.units > DUST || skipped.some((k) => k.chain === l.chain));
+    const complete = real.length === 0;
+    this.log(complete ? "Done. Everything was moved." : "Finished, but some KDA is still on chain. See the summary below.");
+    for (const l of left) this.log(`  Left: ${l.where}, chain ${l.chain}: ${kda(l.units)} KDA${real.includes(l) ? "" : " (too small to be worth a network fee)"}`);
+    for (const k of skipped) this.log(`  Skipped chain ${k.chain}: ${k.reason}.`);
+    return { complete, left, skipped };
   }
 }

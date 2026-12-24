@@ -3,7 +3,7 @@
 const $ = (id) => document.getElementById(id);
 const short = (a) => (a.length > 20 ? `${a.slice(0, 10)}…${a.slice(-6)}` : a);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-let WORDS = null, keys = null, rec = null, scanResult = null, destOk = null, running = false;
+let WORDS = null, keys = null, rec = null, scanResult = null, destOk = null, running = false, planBlocked = false;
 
 function log(text) {
   const el = $("log");
@@ -38,7 +38,7 @@ function showSummary(s) {
     const reg = s.registration;
     html += `<tr><td>Registered</td><td>${reg.present && reg.final ? `<span class="ok">yes (${esc(reg.record.kind)})</span>` : reg.present ? "<span class='wait'>not final yet</span>" : "<span class='bad'>no – this tool cannot sign for this vault</span>"}</td></tr>`;
     const res = s.reservation;
-    if (res.present) html += `<tr><td>Reserved payment</td><td class="wait">${res.final ? `Key ${v.counter} is reserved for ${esc(res.record.amount)} KDA to <span class="mono">${esc(res.record.recipient)}</span>. It will be completed first, exactly as reserved.` : "A reservation for the current key is not final yet."}</td></tr>`;
+    if (res.present) html += `<tr><td>Reserved payment</td><td class="wait">${res.final ? `Key ${v.counter} is reserved for ${esc(res.record.amount)} KDA to <span class="mono">${esc(res.record.recipient)}</span>. It will be completed first, exactly as reserved.` : "A payment is reserved for the current key, but the reservation is not final yet (about 10 minutes)."}</td></tr>`;
   }
   html += `<tr><td>Receiving address</td><td class="mono">${esc(keys.intake.account)}</td></tr>`;
   html += `<tr><td>Fee key</td><td class="mono">${esc(keys.fee.account)}</td></tr>`;
@@ -48,19 +48,53 @@ function showSummary(s) {
 }
 
 function showPlan() {
-  const v = scanResult.vault, dest = $("dest").value.trim();
+  const dest = $("dest").value.trim();
+  const plan = vaultPlan(scanResult, dest);
   const items = [];
-  if (v.exists && v.balance > 0n) {
-    const res = scanResult.reservation;
-    if (res.present && res.final && res.record.recipient !== dest)
-      items.push(`Complete the payment already reserved: ${esc(res.record.amount)} KDA to <span class="mono">${esc(short(res.record.recipient))}</span>.`);
-    items.push(`Move the vault's KDA (${esc(kda(v.balance))} KDA) to <span class="mono">${esc(short(dest))}</span>. The fee key pays about 0.015 KDA in network fees.`);
+  let blocked = false, needsAck = false;
+  if (plan.pending) {
+    items.push(`<span class="wait">A payment is reserved for the vault's current key, but the reservation is not final yet, so how the ${esc(kda(plan.total))} KDA will be split cannot be shown. Wait about 10 minutes, then press <b>Find my vault</b> again.</span>`);
+    blocked = true;
+  } else if (plan.total > 0n) {
+    if (plan.reserved) {
+      needsAck = true;
+      items.push(`<b>${esc(kda(plan.reserved.units))} KDA</b> from the vault go to <span class="mono">${esc(plan.reserved.recipient)}</span>. ` +
+        `This payment was already reserved on chain for the vault's current key (by Kuantum or another device), and it is the only payment that key may ever make, so it is completed exactly as reserved.`);
+      items.push(plan.toDestination > 0n
+        ? `Then the rest, <b>${esc(kda(plan.toDestination))} KDA</b>, goes from the vault to your address <span class="mono">${esc(dest)}</span>.`
+        : `<span class="bad">Nothing from the vault reaches your address <span class="mono">${esc(dest)}</span>: the reserved payment takes the whole vault.</span>`);
+    } else {
+      items.push(`<b>${esc(kda(plan.toDestination))} KDA</b> from the vault go to <span class="mono">${esc(dest)}</span>.`);
+    }
   }
   const small = scanResult.small.filter((s) => (s.intake ?? 0n) > 0n || (s.fee ?? 0n) > 0n);
-  if (small.length) items.push(`Move what the receiving address and the fee key hold (${small.length} chain${small.length > 1 ? "s" : ""}), less a small network fee on each.`);
+  const smallTotal = small.reduce((t, s) => t + (s.intake ?? 0n) + (s.fee ?? 0n), 0n);
+  if (small.length) items.push(`Up to <b>${esc(kda(smallTotal))} KDA</b> from the receiving address and the fee key (${small.length} chain${small.length > 1 ? "s" : ""}) go to <span class="mono">${esc(dest)}</span>, less the network fees. Amounts too small to cover a fee stay where they are.`);
   if (!items.length) items.push("There is nothing to move.");
   $("plan").innerHTML = "<ol>" + items.map((i) => `<li>${i}</li>`).join("") + "</ol>" +
-    "<p class='dim'>The fee key needs about 0.025 KDA on chain " + esc(CONFIG.chain) + " for the vault payment. If it has less, the tool tops it up from the receiving address, or tells you what to send.</p>";
+    (plan.total > 0n && !plan.pending ? "<p class='dim'>Network fees for the vault (about 0.015 KDA) are paid by the fee key on chain " + esc(CONFIG.chain) +
+      ". It must hold at least 0.0225 KDA there; about 0.05 KDA is a comfortable amount. If it holds less, the tool tops it up from the receiving address, or tells you what to send.</p>" : "");
+  $("ackRow").classList.toggle("hidden", !needsAck);
+  $("ack").checked = false;
+  planBlocked = blocked;
+  updateGo();
+}
+
+function updateGo() {
+  const ackOk = $("ackRow").classList.contains("hidden") || $("ack").checked;
+  $("go").disabled = running || planBlocked || !destOk || !$("confirm").checked || !ackOk;
+}
+
+function showResult(r) {
+  const el = $("result");
+  el.classList.remove("hidden");
+  const rows = r.left.map((l) => `<tr><td>${esc(l.where)}</td><td>${esc(l.chain)}</td><td>${esc(kda(l.units))} KDA</td></tr>`).join("");
+  el.innerHTML = (r.complete
+    ? "<h2 class='ok'>Done: everything was moved</h2>"
+    : "<h2 class='wait'>Finished, but some KDA is still on chain</h2><p>Do not retire these words yet. Fix the reason below and run again.</p>") +
+    (rows ? `<table><tr><th>Still on</th><th>Chain</th><th>Amount</th></tr>${rows}</table>` +
+      (r.complete ? "<p class='dim'>These amounts are too small to be worth a network fee.</p>" : "") : "") +
+    r.skipped.map((k) => `<p class="bad">Chain ${esc(k.chain)} skipped: ${esc(k.reason)}.</p>`).join("");
 }
 
 async function find() {
@@ -90,22 +124,21 @@ async function checkDest() {
     if (status === "mismatch") throw new Error("That address exists with a different key on chain " + CONFIG.chain + ". KDA sent there would fail.");
     $("destStatus").innerHTML = status === "match" ? "<span class='ok'>Address found on chain " + esc(CONFIG.chain) + ".</span>" : "<span class='wait'>New address: it will be created on the first payment. Make sure you hold its key.</span>";
     destOk = dest; showPlan(); $("step3").classList.remove("hidden");
-    $("go").disabled = !$("confirm").checked;
   } catch (e) { $("destStatus").innerHTML = `<span class="bad">${esc(e.message || e)}</span>`; }
 }
 
 async function go() {
   if (running || !destOk || destOk !== $("dest").value.trim()) return;
-  running = true; $("go").disabled = true; $("find").disabled = true; $("checkDest").disabled = true;
-  $("progress").classList.remove("hidden");
+  running = true; updateGo(); $("find").disabled = true; $("checkDest").disabled = true;
+  $("progress").classList.remove("hidden"); $("result").classList.add("hidden");
   try {
-    await rec.recoverAll(destOk);
-    scanResult = await rec.scan(); showSummary(scanResult);
+    showResult(await rec.recoverAll(destOk));
+    scanResult = await rec.scan(); showSummary(scanResult); showPlan();
   } catch (e) {
     log(`Stopped: ${e.message || e}`);
   } finally {
     running = false; $("find").disabled = false; $("checkDest").disabled = false;
-    $("go").disabled = !$("confirm").checked;
+    updateGo();
   }
 }
 
@@ -115,6 +148,7 @@ $("version").textContent = VERSION_TEXT;
 $("find").onclick = find;
 $("checkDest").onclick = checkDest;
 $("dest").oninput = () => { destOk = null; $("go").disabled = true; $("step3").classList.add("hidden"); $("destStatus").textContent = ""; };
-$("confirm").onchange = () => { $("go").disabled = !($("confirm").checked && destOk); };
+$("confirm").onchange = updateGo;
+$("ack").onchange = updateGo;
 $("go").onclick = go;
 window.addEventListener("beforeunload", (e) => { if (running) { e.preventDefault(); e.returnValue = ""; } });

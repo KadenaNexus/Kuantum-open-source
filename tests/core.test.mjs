@@ -21,7 +21,8 @@ test("keys and addresses match the Kuantum wallet's own derivation (vectors.json
     const p = k.vault.plan(v.plan.counter, v.plan.recipient, v.plan.amount);
     assert.equal(p.digest, v.plan.digest);
     assert.equal(p["next-fingerprint"], v.plan.nextFingerprint);
-    assert.equal(k.vault.sign(0, v.plan.recipient, v.plan.amount).signature[0], v.signatureFirst);
+    assert.deepEqual(k.vault.sign(0, v.plan.recipient, v.plan.amount).signature, v.signature);
+    assert.equal(v.signature.length, 67);
   }
 });
 
@@ -81,4 +82,17 @@ test("a reservation counts as final only when every node shows the same record a
   await assert.rejects(fakeRecovery(k, [[rec, rec], [other, other]]).reservation(0), /disagree/);
   const foreign = { ...rec, owner: "k:" + "9".repeat(64) };
   await assert.rejects(fakeRecovery(k, [[foreign, foreign], [foreign, foreign]]).reservation(0), /unreadable/);
+});
+
+test("the confirmation shows what actually reaches the destination when a payment is already reserved", async () => {
+  const { vaultPlan } = await import("../src/recovery.js");
+  const A = "k:" + "1".repeat(64), B = "k:" + "2".repeat(64);
+  const vault = { exists: true, counter: 0, balance: 12500000000000n };
+  const final = (recipient, amount) => ({ present: true, final: true, record: { recipient, amount } });
+  // The case from the review: 12.5 KDA reserved to A, the user types B -> B receives nothing from the vault.
+  assert.deepEqual(vaultPlan({ vault, reservation: final(A, "12.5") }, B), { reserved: { recipient: A, units: 12500000000000n }, toDestination: 0n, total: 12500000000000n });
+  assert.equal(vaultPlan({ vault, reservation: final(A, "5.0") }, B).toDestination, 7500000000000n);
+  assert.deepEqual(vaultPlan({ vault, reservation: final(B, "5.0") }, B), { reserved: null, toDestination: 12500000000000n, total: 12500000000000n });
+  assert.deepEqual(vaultPlan({ vault, reservation: { present: false } }, B), { reserved: null, toDestination: 12500000000000n, total: 12500000000000n });
+  assert.equal(vaultPlan({ vault, reservation: { present: true, final: false } }, B).pending, true);
 });

@@ -119,7 +119,7 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             pass   # the test closed the page
 
 
-def run_page(browser, phrase, dest, expect_text):
+def run_page(browser, phrase, dest, expect_text, plan_checks=()):
     page = browser.new_page()
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
@@ -131,10 +131,16 @@ def run_page(browser, phrase, dest, expect_text):
     page.fill("#dest", dest)
     page.click("#checkDest")
     expect(page.locator("#step3")).to_be_visible(timeout=30000)
+    plan = page.inner_text("#plan")
+    for text in plan_checks:
+        assert text in plan, (text, plan)
     page.check("#confirm")
+    if page.locator("#ackRow").is_visible():
+        assert page.locator("#go").is_disabled(), "the reserved payment must be acknowledged before anything is sent"
+        page.check("#ack")
     page.click("#go")
     expect(page.locator("#log")).to_contain_text(expect_text, timeout=240000)
-    log = page.inner_text("#log")
+    log = page.inner_text("#log") + "\n" + page.inner_text("#result")
     assert not errors, errors
     page.close()
     return summary, log
@@ -195,6 +201,7 @@ HTTPServer(("127.0.0.1", int(sys.argv[2])), s.Handler).serve_forever()
                  [{"name": "coin.TRANSFER", "args": ["sender00", k["intake"], 3.0]}])
             summary, log = run_page(browser, PHRASES[0], DEST, "Done.")
             assert "50.001 KDA" in summary, summary
+            assert "everything was moved" in log, log
             assert balance(k["vault"]) == 0.0, balance(k["vault"])
             assert counter(k) == 1
             got = balance(DEST)
@@ -228,7 +235,8 @@ writeFileSync("/tmp/sig0.json", JSON.stringify(k.vault.sign(0, process.argv[2], 
                            "next-fingerprint": p1["next-fingerprint"]},
                  [{"name": f"{RM}.RESERVE", "args": [k2["fee"], k2["vaultId"], {"int": 1}, p1["digest"]]}], pub=k2["feePub"], sender=k2["fee"])
             other_before, dest_before = balance(OTHER), balance(DEST)
-            summary, log = run_page(browser, PHRASES[1], DEST, "Done.")
+            summary, log = run_page(browser, PHRASES[1], DEST, "Done.",
+                                    plan_checks=("5.0 KDA from the vault go to " + OTHER, "the rest, 14.001 KDA, goes from the vault to your address " + DEST))
             assert "reserved for 5.0 KDA" in summary, summary
             assert "completed first, as reserved" in log, log
             assert abs(balance(OTHER) - other_before - 5.0) < 1e-9, balance(OTHER)
